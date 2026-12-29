@@ -57,18 +57,33 @@ ${c(BOLD, "COMMANDS")}
     --output-weight <n>           Weight for blended metric output price
     --include-unpriced            Include unpriced models after ranked matches
     --min-context <k>             Only models with at least k thousand tokens of context
+    --mine                        Only routes you can call (a key it accepted, or a runtime that answered)
   ${c(CYAN, "ranked")}                        Routes in the order kosha:<strategy> tries them
     --strategy <name>             cheapest | fastest | reliable | balanced (default cheapest)
     --min-context <k>             Only models with at least k thousand tokens of context
+    --mine                        Only routes you can call
+  ${c(CYAN, "offpeak")}                       Active and upcoming off-peak discounts (plan & PAYG)
+    --provider <name>             Filter by serving-layer provider
+    --active                      Only models currently in an off-peak discount window
+    --mine                        Only routes you can call
   ${c(CYAN, "routes")} <id|alias>             Show all provider routes for a model
   ${c(CYAN, "providers")}                     List all providers and their status
   ${c(CYAN, "resolve")} <alias>               Resolve an alias to canonical model ID
   ${c(CYAN, "latest")}                        Force-fetch latest model/provider details
     --provider <name>             Scope latest fetch to one provider
+  ${c(CYAN, "newest")} ${c(DIM, "(new)")}                  The newest models, newest first (maker's route)
+    --days <n>                    Window in days (default 30)
+    --limit <n>                   Maximum rows (default 25)
+    --provider <name>             Only this serving provider
+    --mode <mode>                 Only this mode (chat, embedding, image…)
+    --all                         Every route, not just the maker's
   ${c(CYAN, "refresh")} ${c(DIM, "(update)")}              Force re-discover all providers (bypass cache)
     --provider <name>             Refresh only one provider
-  ${c(CYAN, "doctor")} ${c(DIM, "(health)")}               Deprecation warnings + provider health, no network
+  ${c(CYAN, "doctor")} ${c(DIM, "(health)")}               Deprecation warnings + provider health (uses the cache when fresh)
+    --verify-trust                Show supply-chain & release verification report (2 deps, SBOM, commands)
     --ci                          Exit non-zero on lifecycle findings (alias: --fail-on-warning)
+    --model <ids>                 Check only these models or aliases (comma-separated)
+    --deprecation-window <days>   How far ahead a sunset counts (default 30)
   ${c(CYAN, "spend")} ${c(DIM, "(usage)")}                 Roll up the proxy spend ledger
     --since <iso-date>            Start of the window (default: all rows)
     --until <iso-date>            End of the window (a bare date includes that day)
@@ -77,8 +92,12 @@ ${c(BOLD, "COMMANDS")}
   ${c(CYAN, "registry export")}               Write the catalog in snapshot format (for local mode)
     --output <file>               Write to a file instead of stdout
     --provider <name>             Export only one provider
+  ${c(CYAN, "registry accept <prov>/<model>")} Accept a price quarantine is holding, once checked
   ${c(CYAN, "serve")} [--port 3000]           Start HTTP API server (binds 127.0.0.1)
     --host <address>              Bind address; set KOSHA_PROXY_TOKEN before exposing
+  ${c(CYAN, "mcp")} ${c(DIM, "(kosha-mcp)")}               Start the MCP server over stdio
+  ${c(CYAN, "opencode")} [--json]             List models configured in your local OpenCode CLI
+  ${c(CYAN, "nudge")} [off|on|status]         Manage the polite support reminder (off = hide forever)
 
 ${c(BOLD, "CATALOG SOURCE")}
   Without a key, model data comes from models.dev and LiteLLM (${c(CYAN, "community")}).
@@ -115,6 +134,7 @@ ${c(BOLD, "EXAMPLES")}
   ${c(DIM, "$")} kosha capable vision
   ${c(DIM, "$")} kosha capable embeddings --limit 5
   ${c(DIM, "$")} kosha cheapest --role image --limit 3
+  ${c(DIM, "$")} kosha offpeak --active
   ${c(DIM, "$")} kosha routes claude-opus-4-8
   ${c(DIM, "$")} kosha routes gpt-4o --json
   ${c(DIM, "$")} kosha providers
@@ -135,6 +155,21 @@ export function showVersion(): void {
 	console.log(`kosha-discovery v${VERSION}`);
 }
 
+const ANSI_SGR_PATTERN = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+
+/** Approximate terminal display width after stripping ANSI codes and combining marks. */
+function visibleWidth(text: string): number {
+	const stripped = text.replace(ANSI_SGR_PATTERN, "").replace(/\p{M}/gu, "");
+	return [...stripped].length;
+}
+
+const SPLASH_INNER_WIDTH = 51;
+
+function splashRow(content: string): string {
+	const pad = Math.max(0, SPLASH_INNER_WIDTH - visibleWidth(content));
+	return `${c(MAGENTA, "  \u2551")}${content}${" ".repeat(pad)}${c(MAGENTA, "\u2551")}`;
+}
+
 /**
  * Display a branded splash screen when `kosha` is invoked with no arguments.
  *
@@ -146,25 +181,28 @@ export function showSplash(): void {
 	const mascot1 = `${c(CYAN, " /\\_/\\ ")} ${c(DIM, "assistant mascot")}`;
 	const mascot2 = `${c(CYAN, "( o.o )")} ${c(DIM, "ready to route")}`;
 	const mascot3 = `${c(CYAN, " > ^ < ")} ${c(DIM, "providers + models")}`;
+	const bar = "\u2550".repeat(SPLASH_INNER_WIDTH);
 
 	console.log(`
-${c(MAGENTA, "  \u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557")}
-${c(MAGENTA, "  \u2551")}                                                   ${c(MAGENTA, "\u2551")}
-${c(MAGENTA, "  \u2551")}   ${c(BOLD, "  \u2588\u2584\u2580 \u2588\u2580\u2588 \u2588\u2580 \u2588 \u2588 \u2584\u2580\u2588")}                         ${c(MAGENTA, "\u2551")}
-${c(MAGENTA, "  \u2551")}   ${c(BOLD, "  \u2588 \u2588 \u2588\u2584\u2588 \u2584\u2588 \u2588\u2580\u2588 \u2588\u2580\u2588")}    ${c(DIM, "\u0915\u094B\u0936 \u2014 treasury")}        ${c(MAGENTA, "\u2551")}
-${c(MAGENTA, "  \u2551")}                                                   ${c(MAGENTA, "\u2551")}
-${c(MAGENTA, "  \u2551")}   ${brandWord} ${c(DIM, "AI Model & Provider Discovery Registry")}  ${c(MAGENTA, "\u2551")}
-${c(MAGENTA, "  \u2551")}   ${c(DIM, `v${VERSION}`)}                                          ${c(MAGENTA, "\u2551")}
-${c(MAGENTA, "  \u2551")}   ${mascot1}                                ${c(MAGENTA, "\u2551")}
-${c(MAGENTA, "  \u2551")}   ${mascot2}                                ${c(MAGENTA, "\u2551")}
-${c(MAGENTA, "  \u2551")}   ${mascot3}                                ${c(MAGENTA, "\u2551")}
-${c(MAGENTA, "  \u2551")}                                                   ${c(MAGENTA, "\u2551")}
-${c(MAGENTA, "  \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255D")}
+${c(MAGENTA, `  \u2554${bar}\u2557`)}
+${splashRow("")}
+${splashRow(`     ${c(BOLD, "\u2588\u2584\u2580 \u2588\u2580\u2588 \u2588\u2580 \u2588 \u2588 \u2584\u2580\u2588")}`)}
+${splashRow(`     ${c(BOLD, "\u2588 \u2588 \u2588\u2584\u2588 \u2584\u2588 \u2588\u2580\u2588 \u2588\u2580\u2588")}    ${c(DIM, "\u0915\u094B\u0936 \u2014 treasury")}`)}
+${splashRow("")}
+${splashRow(`   ${brandWord} ${c(DIM, "AI Model & Provider Discovery Registry")}`)}
+${splashRow(`   ${c(DIM, `v${VERSION}`)}`)}
+${splashRow(`   ${mascot1}`)}
+${splashRow(`   ${mascot2}`)}
+${splashRow(`   ${mascot3}`)}
+${splashRow("")}
+${c(MAGENTA, `  \u255A${bar}\u255D`)}
 
   ${c(BOLD, "Quick start:")}
 
     ${c(CYAN, "kosha discover")}       Scan all providers for models
     ${c(CYAN, "kosha enrich")}         Update pricing from LiteLLM without re-discovery
+    ${c(CYAN, "kosha offpeak")}        Active & upcoming off-peak discounts
+    ${c(CYAN, "kosha opencode")}       List local OpenCode CLI models [--json]
     ${c(CYAN, "kosha list")}           List all discovered models
     ${c(CYAN, "kosha search")} ${c(DIM, "<q>")}     Search by name or ID
     ${c(CYAN, "kosha model")} ${c(DIM, "<id>")}     Detailed info for one model
@@ -175,6 +213,7 @@ ${c(MAGENTA, "  \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u25
     ${c(CYAN, "kosha routes")} ${c(DIM, "<id>")}    All provider routes for a model
     ${c(CYAN, "kosha providers")}      Show provider status
     ${c(CYAN, "kosha latest")}         Force-fetch latest provider/model details
+    ${c(CYAN, "kosha mcp")}            Start the MCP server over stdio
     ${c(CYAN, "kosha serve")}          Start the HTTP API server
 
   ${c(DIM, "Run")} ${c(CYAN, "kosha --help")} ${c(DIM, "for full usage.")}

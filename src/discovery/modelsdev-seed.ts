@@ -11,15 +11,16 @@
  * @module
  */
 
-import type { ModelCard, ModelMode, ModelPricing, ModelStatus } from "../types.js";
+import { isPlausibleBandWrite } from "../price-trust.js";
+import { isSubscriptionPlanProvider, SUBSCRIPTION_PLANS } from "../subscription-plans.js";
+import type { ModelCard, ModelMode, ModelPricing, ModelStatus, PricingBand } from "../types.js";
 import {
 	applyFreeTierFlag,
 	CATALOG_ONLY_CAPABILITY,
 	FREE_TIER_CAPABILITY,
-	isFreeTier,
 	SUBSCRIPTION_PLAN_CAPABILITY,
 } from "./free-tier.js";
-import { loadModelsDevCatalog, type ModelsDevModel, type ModelsDevProvider } from "./modelsdev-catalog.js";
+import { loadModelsDevCatalog, type ModelsDevCost, type ModelsDevModel, type ModelsDevProvider } from "./modelsdev-catalog.js";
 
 /** Maximum models seeded for a single provider. */
 const MAX_MODELS_PER_SEED = 1_000;
@@ -40,6 +41,7 @@ const MAX_ID_LENGTH = 256;
 const PROVIDER_SLUG_ALIASES: Record<string, readonly string[]> = {
 	anthropic: ["anthropic"],
 	openai: ["openai"],
+	opencode: ["opencode"],
 	google: ["google"],
 	deepseek: ["deepseek"],
 	zai: ["zai"],
@@ -57,6 +59,7 @@ const PROVIDER_SLUG_ALIASES: Record<string, readonly string[]> = {
 	perplexity: ["perplexity"],
 	cerebras: ["cerebras"],
 	deepinfra: ["deepinfra"],
+	kunavo: ["kunavo"],
 	xai: ["xai"],
 	nvidia: ["nvidia"],
 	// GLM is published under the `zhipuai` slug; without this the keyless
@@ -81,6 +84,8 @@ const PROVIDER_SLUG_ALIASES: Record<string, readonly string[]> = {
 	thinkingmachines: ["thinkingmachines"],
 	vertex: ["google-vertex", "google-vertex-anthropic"],
 	bedrock: ["amazon-bedrock"],
+	// Every plan's provider ID is its models.dev slug.
+	...Object.fromEntries(SUBSCRIPTION_PLANS.map((plan) => [plan.providerId, [plan.providerId]])),
 };
 
 /** Every models.dev slug already served through a mapped kosha provider. */
@@ -93,7 +98,11 @@ export function mappedModelsDevSlugs(): Set<string> {
  * tokens, so the $0 says nothing about what the model costs.
  */
 export function isSubscriptionPlanSlug(slug: string): boolean {
-	return /(^|-)(coding|code|token)-plan(-|$)/.test(slug) || SUBSCRIPTION_BILLED_SLUGS.has(slug);
+	return (
+		isSubscriptionPlanProvider(slug) ||
+		/(^|-)(coding|code|token|step)-plan(-|$)/.test(slug) ||
+		SUBSCRIPTION_BILLED_SLUGS.has(slug)
+	);
 }
 
 /**
@@ -128,14 +137,23 @@ export async function getCatalogOnlySeed(slug: string): Promise<ModelCard[]> {
 function markCatalogOnly(card: ModelCard, plan: boolean): ModelCard {
 	const raw = card.rawCapabilities ?? card.capabilities;
 	if (!plan) return { ...card, rawCapabilities: [...raw, CATALOG_ONLY_CAPABILITY] };
+	return stripPlanPrice(card, [CATALOG_ONLY_CAPABILITY]);
+}
 
+/**
+ * A plan's catalog price is not a price anyone pays per token: $0 means the
+ * subscription pays, and a nonzero figure may be an overage rate or a copied
+ * pay-as-you-go rate, and nothing says which. Drop it and the free-tier tag,
+ * and mark the card as plan-billed.
+ */
+function stripPlanPrice(card: ModelCard, extraRaw: readonly string[] = []): ModelCard {
+	const raw = card.rawCapabilities ?? card.capabilities;
 	const notFree = (capability: string) => capability !== FREE_TIER_CAPABILITY;
-	const { pricing, ...rest } = card;
+	const { pricing: _planPrice, ...rest } = card;
 	return {
 		...rest,
-		...(pricing && !isFreeTier(card) ? { pricing } : {}),
 		capabilities: card.capabilities.filter(notFree),
-		rawCapabilities: [...raw.filter(notFree), CATALOG_ONLY_CAPABILITY, SUBSCRIPTION_PLAN_CAPABILITY],
+		rawCapabilities: [...raw.filter(notFree), ...extraRaw, SUBSCRIPTION_PLAN_CAPABILITY],
 	};
 }
 
@@ -152,6 +170,7 @@ export async function getModelsDevSeed(providerId: string): Promise<ModelCard[]>
 	const seenIds = new Set<string>();
 
 	for (const slug of slugs) {
+		const plan = isSubscriptionPlanSlug(slug);
 		const provider: ModelsDevProvider | undefined = catalog[slug];
 		if (!provider || typeof provider !== "object") continue;
 		const models = provider.models;
@@ -166,7 +185,7 @@ export async function getModelsDevSeed(providerId: string): Promise<ModelCard[]>
 			seenIds.add(id);
 
 			const card = buildSeedCard(id, providerId, entry);
-			if (card) seeds.push(card);
+			if (card) seeds.push(plan ? stripPlanPrice(card) : card);
 		}
 	}
 
@@ -288,24 +307,52 @@ function extractPricing(entry: ModelsDevModel): ModelPricing | undefined {
 	const cost = entry.cost;
 	if (!cost) return undefined;
 
-	const hasSignal =
-		isFiniteNumber(cost.input) ||
-		isFiniteNumber(cost.output) ||
-		isFiniteNumber(cost.cache_read) ||
-		isFiniteNumber(cost.cache_write) ||
-		isFiniteNumber(cost.batch?.input) ||
-		isFiniteNumber(cost.batch?.output);
-	if (!hasSignal) return undefined;
+	const hasBaseRates = isFiniteNumber(cost.input) && isFiniteNumber(cost.output);
+	if (!hasBaseRates) return undefined;
 
 	const pricing: ModelPricing = {
-		inputPerMillion: cost.input ?? 0,
-		outputPerMillion: cost.output ?? 0,
+		inputPerMillion: cost.input!,
+		outputPerMillion: cost.output!,
 	};
 	if (isFiniteNumber(cost.cache_read)) pricing.cacheReadPerMillion = cost.cache_read;
 	if (isFiniteNumber(cost.cache_write)) pricing.cacheWritePerMillion = cost.cache_write;
 	if (isFiniteNumber(cost.batch?.input)) pricing.batchInputPerMillion = cost.batch.input;
 	if (isFiniteNumber(cost.batch?.output)) pricing.batchOutputPerMillion = cost.batch.output;
+	const bands = contextBands(cost);
+	const first = bands[0];
+	if (first) {
+		pricing.bands = bands;
+		pricing.longContextThresholdTokens = first.aboveInputTokens;
+		pricing.longContextInputPerMillion = first.inputPerMillion;
+		pricing.longContextOutputPerMillion = first.outputPerMillion;
+	}
 	return pricing;
+}
+
+// context_over_200k can be a mirror of a tier whose actual threshold is 272K.
+// Adding both would start charging the long rate 72K tokens too soon.
+function contextBands(cost: ModelsDevCost): PricingBand[] {
+	const bands: PricingBand[] = [];
+	function add(size: number, rates: NonNullable<ModelsDevCost["context_over_200k"]>) {
+		const { input, output, cache_read, cache_write } = rates;
+		if (!isFiniteNumber(input) || input < 0 || !isFiniteNumber(output) || output < 0) return;
+		bands.push({
+			aboveInputTokens: size,
+			inputPerMillion: input,
+			outputPerMillion: output,
+			...(isFiniteNumber(cache_read) && cache_read >= 0 ? { cacheReadPerMillion: cache_read } : {}),
+			...(isPlausibleBandWrite(input, cache_write) ? { cacheWritePerMillion: cache_write } : {}),
+		});
+	}
+	if (Array.isArray(cost.tiers)) {
+		for (const entry of cost.tiers) {
+			const tier = entry?.tier;
+			if (tier?.type !== "context" || !isFiniteNumber(tier.size) || !Number.isSafeInteger(tier.size) || tier.size <= 0) continue;
+			add(tier.size, entry);
+		}
+	}
+	if (!bands.length && cost.context_over_200k) add(200_000, cost.context_over_200k);
+	return bands.sort((a, b) => a.aboveInputTokens - b.aboveInputTokens);
 }
 
 function isFiniteNumber(value: number | undefined): value is number {

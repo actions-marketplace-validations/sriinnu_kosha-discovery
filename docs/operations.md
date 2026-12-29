@@ -28,7 +28,9 @@ Costs are **estimates** — there is no tokenizer in the hot path. kosha approxi
 
 ### Monthly budget gate
 
-Set `KOSHA_MONTHLY_BUDGET_USD` and the proxy enforces it per request. Spend is summed over the **current UTC calendar month** (`readSpendForMonth` reads only that month's partition plus any legacy rows). The cap is **global** — always compared against total spend, never a tenant's slice, so a caller cannot escape it by sending a fresh tenant tag. Set `KOSHA_TENANT_BUDGET_USD` for an additional per-tenant cap on tagged requests. When either cap is hit the proxy returns `429` with two headers:
+Set `KOSHA_MONTHLY_BUDGET_USD` and the proxy enforces it per request. Spend is summed over the **current UTC calendar month** (`readSpendForMonth` reads only that month's partition plus any legacy rows). The cap is **global** — always compared against total spend, never a tenant's slice, so a caller cannot escape it by sending a fresh tenant tag. Set `KOSHA_TENANT_BUDGET_USD` for an additional per-tenant cap; while it is set, requests with no tenant tag share one `untagged` bucket, so leaving the tag off doesn't skip the cap.
+
+Both values are plain dollar amounts (`500`, `12.5`). `0` is a real budget: nothing paid goes through, while $0 routes (local runtimes, plans you hold) still run. Anything else (`$50`, `1,000`, `50usd`, `-3`) stops `kosha serve` at start, and the proxy answers `503` until it's fixed; it is never read as "no budget". When either cap is hit the proxy returns `429` with two headers:
 
 ```
 x-kosha-budget-remaining-usd: 0.0000
@@ -37,7 +39,9 @@ x-kosha-budget-usd: 500.00
 
 If the ledger is unreadable (permissions, partial mount), the proxy **fails closed** with `503 budget enforcement unavailable` — it will not treat an unreadable ledger as "spent $0".
 
-Tenants are opt-in: send `x-kosha-tenant: <name>` on a proxied request (or, when no `KOSHA_PROXY_TOKEN` is set, the legacy `Authorization: Bearer kosha-tenant-<name>`) and that caller's spend is bucketed under the tag. `kosha spend --tenant <name>` reports it; `KOSHA_TENANT_BUDGET_USD` caps it.
+Streamed requests are reconciled too: the proxy asks the upstream for `stream_options.include_usage` and drops that usage chunk again if the caller didn't ask for it. A provider that answers `400` to the option gets the request again without it, and isn't asked again for the life of the process.
+
+Tenants are labels: send `x-kosha-tenant: <name>` on a proxied request (or, when no `KOSHA_PROXY_TOKEN` is set, the legacy `Authorization: Bearer kosha-tenant-<name>`) and that caller's spend is bucketed under the tag. `kosha spend --tenant <name>` reports it; `KOSHA_TENANT_BUDGET_USD` caps it.
 
 Streaming responses write their row **before** the body is relayed, carrying the pre-flight estimate; when the stream ends with a usage block, a second `kind: "adjustment"` row records the delta to the actual cost. Summing every row's contribution (`ledgerRowUsd`) therefore yields actual spend, and a client that disconnects mid-stream is still charged its estimate.
 
@@ -135,16 +139,36 @@ Each proxied upstream fetch must return headers (and, for non-streaming calls, i
 
 ### Clear a quarantined price
 
-On every manifest merge, kosha compares fresh rates to the previous snapshot. A per-million rate that moved by more than 75% in either direction is treated as a suspect publish (provider returns 0, garbage units, a realignment) — the old pricing is kept and the row is tagged `pricing_quarantined` so downstream consumers don't get silently over- or under-charged. Smaller moves (25%+) are logged to `~/.kosha/anomalies.json` as a heads-up without blocking the update.
+On every manifest merge, kosha compares fresh rates to the previous snapshot. Every rate that bills or ranks is compared: per-token, cache, batch, image, audio, video, per-character, per-request and long-context. A rate that moved by 75% or more in either direction is treated as a suspect publish (a provider returning 0, garbage units, a realignment). The old pricing is kept, and the row is tagged `pricing_quarantined` so downstream consumers aren't silently over- or undercharged. The held price is also the one kosha itself uses. It's copied back into the in-memory registry and the cache, so `cheapest`, the MCP tools, the proxy and the budget all see the held rate and the tag. Smaller moves (25%+) are logged to `~/.kosha/anomalies.json` as a heads-up and don't block the update.
 
-To accept a legitimate large price change that quarantine is holding back, clear the previous snapshot so there is nothing to compare against, then re-discover:
+Each move is also compared with an anchor: the highest input and output rates accepted in the last 30 days, kept on the manifest row as `priceAnchor`. A price below half the anchor, or above 4× it, is held even when each step was small, so a price can't walk down 15% at a time. One real 50% cut goes straight through; a second inside 30 days waits. A move back up toward the anchor is a correction and is taken at once. After 30 days without a new high, the current price becomes the anchor.
+
+A hold is released by waiting: after a day if two sources agree on the new rate, three days if only one lists it, and seven while they disagree. There are two exceptions. A billed input or output rate that falls to `$0`, and any rate cut to under 1% of the last one, are never released by waiting. While a row is held, or its sources disagree, kosha routes and budgets on the highest rate any source reports. A suspect rise therefore applies right away; a suspect drop waits.
+
+A secondary rate (cache, audio, image…) that a catalog suddenly reports as `0` keeps its last real value. A `$0` cache-read rate on a paid model is costed as unknown (half or a tenth of input, depending on the API shape), not as free.
+
+To accept a large price change once you've checked it against the provider's own pricing page:
 
 ```bash
-mv ~/.kosha/registry.json ~/.kosha/registry.json.pre-quarantine
-curl -X POST http://localhost:3000/api/refresh -H 'content-type: application/json' -d '{}'
+kosha registry accept anthropic/claude-opus-4-7
+kosha update
 ```
 
-With no previous manifest, the merge takes fresh pricing verbatim and the `pricing_quarantined` tag is gone. Verify the new rate with `kosha model <alias>` before deleting the backup.
+The acceptance covers exactly the rates the hold is waiting on. If the catalog publishes something different afterwards, that's judged afresh.
+
+The manifest is also the baseline every price is checked against. So a manifest that can't be read falls back to its newest `.bak.<YYYY-MM-DD>` copy rather than accepting every fresh price unchecked. Deleting `registry.json` doesn't clear holds while backups exist.
+
+#### The weekly snapshot
+
+The published snapshot (`snapshot-latest`) goes through the same quarantine, judged against the snapshot published before it, because it seeds `pinned` users, the catalog-outage fallback and first runs. A suspect cut is published at the previous price, tagged `pricing_quarantined`, and listed under "Prices held" in that week's release notes. A suspect rise is published at the higher price right away. The snapshot runs weekly, so a 1- or 3-day hold has passed by the next run and a real cut reaches snapshot users a week late. The 7-day hold for sources that disagree can miss by minutes, because the cron start drifts, and then takes two weeks; that row is published at the highest source's price meanwhile. A collapse to `$0` or under 1% waits until a maintainer releases it from the workflow's manual run:
+
+```bash
+gh workflow run update-kosha-snapshot.yml -f accept=openrouter/deepseek/deepseek-v4.1-flash-1017
+```
+
+The hold state rides on each published card (`pricingHold`, `priceAnchor`, `lastSeenAt`) so the next week can continue it. kosha drops those fields when it reads the snapshot; a local install keeps its own clock.
+
+The snapshot is signed. The workflow signs `kosha-latest.json` with the Ed25519 key in the `KOSHA_SNAPSHOT_SIGNING_KEY` secret and publishes the signature as `kosha-latest.json.sig`; without the secret it refuses to publish. kosha loads a snapshot from the default URL only when that signature verifies against a key built into it (`SNAPSHOT_PUBLIC_KEYS` in `src/discovery/snapshot-catalog.ts`); otherwise it's treated as unreachable and the static list stands in. A mirror set with `KOSHA_SNAPSHOT_URL` is loaded unsigned unless `KOSHA_SNAPSHOT_PUBKEY` pins its own key. To rotate, add the new public key to the list, release, switch the secret, then drop the old key in a later release.
 
 ### Boot degraded mode
 
@@ -153,7 +177,7 @@ On startup kosha runs `discover()`, which loads from the on-disk cache under `~/
 Once the outage passes, a single `POST /api/refresh` (or restart) re-runs discovery and overwrites `~/.kosha/registry.json` atomically (write-to-tmp, then rename), with a `.bak.<YYYY-MM-DD>` ring kept for rollback. If you suspect the cache itself is poisoned, force a bypass:
 
 ```bash
-kosha discover        # force: true — ignores cache and re-fetches every provider
+kosha refresh         # ignores the cache and re-fetches every provider
 ```
 
-Models that disappear from a provider for many consecutive passes are pruned automatically (14-pass TTL), so a transient outage won't leave the catalog full of ghosts, and a restored provider re-populates on the next refresh.
+Models that disappear from a provider for many consecutive passes are pruned automatically once unseen for 30 days, so a transient outage won't leave the catalog full of ghosts, and a restored provider re-populates on the next refresh.

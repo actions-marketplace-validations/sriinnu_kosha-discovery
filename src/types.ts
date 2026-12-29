@@ -61,6 +61,16 @@ export interface ProviderCacheBehavior {
 	notes?: string;
 }
 
+/** A UTC time window when standard peak rates or quota burn apply. */
+export interface ScheduleWindow {
+	/** UTC weekdays, as `Date.getUTCDay()` numbers them (0 is Sunday). */
+	days: number[];
+	/** Inclusive UTC start hour (0..23). */
+	startHourUtc: number;
+	/** Exclusive UTC end hour (0..24; wraps past midnight when start > end). */
+	endHourUtc: number;
+}
+
 /**
  * A price that depends on when the request ran. The card's own rates are the
  * peak rates; `offPeak` replaces them at any time outside `peakWindows`.
@@ -73,13 +83,26 @@ export interface PricingSchedule {
 		cacheReadPerMillion?: number;
 	};
 	/** When the card's own rates apply. A window's end hour is exclusive. */
-	peakWindows: {
-		/** UTC weekdays, as `Date.getUTCDay()` numbers them (0 is Sunday). */
-		days: number[];
-		startHourUtc: number;
-		endHourUtc: number;
-	}[];
+	peakWindows: ScheduleWindow[];
 	/** Where these rates are published. */
+	source: string;
+}
+
+/**
+ * Time-based quota/credit discount schedule for a subscription plan model.
+ * The model carries no per-token USD price; outside `peakWindows`, requests
+ * consume `offPeakMultiplier` of the standard quota (e.g. `0.4` = 60% off).
+ */
+export interface PlanDiscountSchedule {
+	/** Quota/credit burn multiplier outside peak windows in (0, 1). */
+	offPeakMultiplier: number;
+	/** When standard 1.0x quota burn applies. End hour is exclusive. */
+	peakWindows: ScheduleWindow[];
+	/** Human-readable tier label (e.g. `"Night Discount (22:00-08:00 UTC+8)"`). */
+	label?: string;
+	/** Optional caveat for unmodelled rules (e.g. public holidays). */
+	notes?: string;
+	/** Official documentation URL where the schedule is published. */
 	source: string;
 }
 
@@ -189,6 +212,107 @@ export interface ModelPricing {
 	 * (e.g. 128_000 for Gemini 1.5/2.5 tiered pricing).
 	 */
 	longContextThresholdTokens?: number;
+	/**
+	 * Every cache-write lifetime the provider sells, shortest first: Anthropic
+	 * 5m and 1h, OpenAI 30m and 12h, Kimi 5m and 1h. `cacheWritePerMillion`
+	 * mirrors the shortest and `cacheWrite1hPerMillion` the 3600 s tier, so
+	 * readers that only know those keep working.
+	 */
+	cacheWrites?: CacheWriteTier[];
+	/**
+	 * How a cache write bills. `as-input`: there's no write premium, a written
+	 * token bills as ordinary input, and `cacheWritePerMillion` equals
+	 * `inputPerMillion` (never 0, which reads as free). `premium`: writes cost
+	 * their own listed rate. Absent: unknown.
+	 */
+	cacheWriteBilling?: "premium" | "as-input";
+	/** USD per 1M cached tokens per hour of storage (Gemini explicit caching). */
+	cacheStoragePerMillionPerHour?: number;
+	/**
+	 * Higher rates for long prompts, ascending. A request whose prompt (uncached
+	 * input plus cache reads and writes) is over `aboveInputTokens` bills every
+	 * token at that band's rates. The first band is mirrored in `longContext*`.
+	 */
+	bands?: PricingBand[];
+	/**
+	 * Announced future prices. Each carries absolute rates, and the flat fields
+	 * hold the ones in effect when this card was built. `resolvePricing` applies
+	 * every change whose `effectiveAt` has passed, so a baked snapshot still
+	 * bills right after the date.
+	 */
+	changes?: PricingChange[];
+	/** The earliest pending `changes[].effectiveAt`: after it, the flat fields are stale. */
+	pricingValidUntil?: string;
+	/** ISO-4217 currency code for published rates (defaults to `"USD"` when omitted). */
+	currency?: string;
+	/** Optional named upstream service tiers (e.g. OpenAI `"flex"` / `"priority"`). */
+	serviceTiers?: Record<
+		string,
+		{
+			inputPerMillion: number;
+			outputPerMillion: number;
+			cacheReadPerMillion?: number;
+		}
+	>;
+	/** Where the cited rates on this card came from (kosha's own table only). */
+	citation?: PricingCitation;
+}
+
+/** One cache-write lifetime and its price. */
+export interface CacheWriteTier {
+	/** Lifetime in seconds: 300, 1800, 3600, 43200. */
+	ttlSeconds: number;
+	/** USD per 1M tokens written with this lifetime. */
+	perMillion: number;
+}
+
+/** Rates that apply to a whole request once its prompt passes a threshold. */
+export interface PricingBand {
+	/** The band applies when the prompt is over this many tokens (or at it, if `inclusive`). */
+	aboveInputTokens: number;
+	/** xAI's tier starts at 200K exactly, not above it. */
+	inclusive?: boolean;
+	inputPerMillion: number;
+	outputPerMillion: number;
+	cacheReadPerMillion?: number;
+	/** A flat cache-write rate when no lifetime-specific tiers are available. */
+	cacheWritePerMillion?: number;
+	cacheWrites?: CacheWriteTier[];
+}
+
+/** Rates a provider has announced from a date onward. */
+export interface PricingChange {
+	/** ISO-8601 instant with an offset, e.g. `2026-12-01T00:00:00-08:00`. */
+	effectiveAt: string;
+	/** Absolute rates from that instant. Fields left out don't change. */
+	rates: PricingChangeRates;
+	source: string;
+}
+
+/** The fields a {@link PricingChange} may set. */
+export type PricingChangeRates = Partial<
+	Pick<
+		ModelPricing,
+		| "inputPerMillion"
+		| "outputPerMillion"
+		| "cacheReadPerMillion"
+		| "cacheWritePerMillion"
+		| "cacheWrite1hPerMillion"
+		| "cacheWrites"
+		| "cacheStoragePerMillionPerHour"
+		| "batchInputPerMillion"
+		| "batchOutputPerMillion"
+		| "bands"
+	>
+>;
+
+/** The provider page a cited price was read from. */
+export interface PricingCitation {
+	source: string;
+	/** `YYYY-MM-DD` the page was last read by hand. */
+	checkedAt: string;
+	/** The pricing fields the citation set. */
+	fields: string[];
 }
 
 /**
@@ -432,6 +556,17 @@ export interface ModelCard {
 	 * disagree on a price or a limit. Absent on live-API cards.
 	 */
 	catalogSource?: "models.dev" | "litellm" | "snapshot" | "local";
+	/**
+	 * When kosha first saw this model (epoch ms), for models that arrived after
+	 * an earlier discovery. `kosha newest` falls back to it when no catalog has
+	 * a `releaseDate`. Never copied into `releaseDate`.
+	 */
+	firstSeenAt?: number;
+	/**
+	 * Optional time-based quota/credit discount schedule for subscription plan
+	 * models. Never sets `pricing` — plan models remain subscription-billed.
+	 */
+	planSchedule?: PlanDiscountSchedule;
 }
 
 /**
@@ -519,10 +654,48 @@ export interface CheapestModelOptions extends RoleQueryOptions {
 	minContextWindow?: number;
 	/** Extra candidate filter, also applied before `limit` (e.g. "has a key"). */
 	where?: (model: ModelCard) => boolean;
+	/**
+	 * Only routes you can call now (see {@link RouteAccess}). Applied before
+	 * `limit`. Default false: every route is listed, each marked `callable`.
+	 */
+	callableOnly?: boolean;
+	/** Timestamp used for time-of-day pricing and plan discount ranking (defaults to now). */
+	at?: Date | number;
+}
+
+/** Why a route can't be called now. */
+export type UncallableReason =
+	| "unsupported-wire"
+	/** The provider needs a key and none was found. */
+	| "no-key"
+	/** A key was found, and the provider refused it on the last discovery. */
+	| "key-refused"
+	/** Only a Claude subscription OAuth token was found: it is for Claude's own apps, not API calls. */
+	| "subscription-oauth"
+	/** The provider didn't answer on the last discovery (a local runtime that isn't up, a timeout). */
+	| "unreachable";
+
+/**
+ * Whether a route can be called with what this machine holds. kosha lists
+ * every route whether or not you hold a key; this says which you can use.
+ */
+export interface RouteAccess {
+	/** True when kosha found what this provider needs, and the provider didn't refuse it. */
+	callable: boolean;
+	/** Where the provider's credential came from ("none" when there is none). */
+	credentialSource: "env" | "cli" | "config" | "oauth" | "none";
+	/**
+	 * True when the key was checked: the provider's live list answered with it.
+	 * A key can be callable but unverified (a seed-only provider, or a list
+	 * served from the catalog). Always false for providers that need no key.
+	 */
+	keyVerified: boolean;
+	/** Set when `callable` is false. */
+	uncallableReason?: UncallableReason;
 }
 
 /** A ranked cheapest-model match with its computed score. */
-export interface CheapestModelMatch {
+export interface CheapestModelMatch extends Partial<RouteAccess> {
 	/** Ranked model candidate. */
 	model: ModelCard;
 	/** Computed cost score (undefined when model has no usable pricing). */
@@ -550,6 +723,13 @@ export interface CheapestModelResult {
 	priceMetric: PricingMetric;
 	/** Providers that are likely missing required API keys. */
 	missingCredentials: ProviderCredentialPrompt[];
+	/**
+	 * Models a subscription plan pays for, matching the same filters. They have
+	 * no per-token price, so they are never in `matches` and never ranked as
+	 * free; sorted by active quota multiplier, then provider, then id, cut to
+	 * the same `limit`.
+	 */
+	includedInPlans: ModelCard[];
 }
 
 /** Aggregated capability summary returned by {@link ModelRegistry.capabilities}. */
@@ -616,6 +796,20 @@ export interface ProviderInfo {
 	models: ModelCard[];
 	/** Unix timestamp (ms) of the last successful refresh. */
 	lastRefreshed: number;
+	/**
+	 * Set when the live listing failed (most often a rejected key) and these
+	 * models came from the public catalog or an older cache instead. Holds the
+	 * provider's error, so `update` and `doctor` can say why.
+	 */
+	degradedReason?: string;
+	/** Where the models came from instead: the public catalog or the last good cache. */
+	degradedSource?: "catalog" | "cache";
+	/**
+	 * Set when a provider that needs no key (a local runtime) didn't answer and
+	 * its models came from the last good cache. Holds the error. Its routes
+	 * aren't callable until it answers again.
+	 */
+	unreachableReason?: string;
 }
 
 /**
@@ -688,6 +882,11 @@ export interface KoshaConfig {
 	 * `kosha registry export`. Ignored in kosha.config.json.
 	 */
 	catalogFile?: string;
+	/**
+	 * Set to `false` to permanently silence the polite interactive CLI support
+	 * reminder (equivalent to `kosha nudge off` or `KOSHA_NO_NUDGE=1`).
+	 */
+	nudge?: boolean;
 }
 
 /**
@@ -702,6 +901,14 @@ export interface CredentialResult {
 	source: "env" | "cli" | "config" | "oauth" | "none";
 	/** Filesystem path the credential was read from, if applicable. */
 	path?: string;
+	/** Env var the key came from, when `source` is `env`. */
+	envVar?: string;
+	/**
+	 * True when that env var is read by more than one provider (a vendor's
+	 * regions and plans). Such a key is tentative: a provider that rejects it
+	 * drops it quietly, and only a key every reader rejects is reported.
+	 */
+	shared?: boolean;
 	/**
 	 * Provider-specific metadata bag.
 	 * For AWS Bedrock: `{ region: "us-east-1" }`.

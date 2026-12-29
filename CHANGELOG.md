@@ -13,6 +13,240 @@ is tracked separately via `DISCOVERY_SCHEMA_VERSION` (v1 as of 0.8.0).
 
 ## [Unreleased]
 
+## [1.21.1] — 2026-12-28
+
+### Added
+
+- **`npx` binary & MCP launch ergonomics** — Added `bin["kosha-discovery"]` in `package.json` so `npx @sriinnu/kosha-discovery <cmd>` resolves cleanly across npm, PowerShell, and WSL; added `kosha mcp` / `kosha-mcp` CLI subcommands launching stdio MCP before config/registry load; added `runtimeHint: "npx"` and `packageArguments: ["mcp"]` to `server.json`; declared `glama.json` maintainer manifest and added the Glama MCP badge on `README.md` (#156, #158).
+- **MCP tool metadata & validation** — Added `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), `additionalProperties: false`, enums, and input bounds across all 15 MCP tools; added `serverInfo.title` and `instructions`; added strict `jsonrpc === "2.0"` checks, silent notification handling, `isError: true` for `ToolExecutionError`, and `-32002` for unknown resource URIs (#158).
+- **Cold zero-key CI smoke test** — Added a Linux Node 24 UTC packed-tarball smoke step (`npx --yes --package="$TGZ" kosha-discovery ...`) verifying `offpeak`, `cheapest --capability tool_use`, and `mcp` initialization (#158).
+
+### Fixed
+
+- **Ollama & digest handling** — Read Ollama `capabilities` arrays (`tools`, `thinking`, `vision`, `embedding`) and removed a duplicate branch; exempted exact 64/128-hex values on hash field names (`digest`, `sha256`, `sha512`, `checksum`, `etag`) from `hex_payload` rejection (#158).
+- **Snapshot catalog redirects & verification** — Implemented bounded manual redirects (max 3 hops, HTTPS-only, private/loopback IP blocking, GitHub release asset host pinning for the default URL) and raw-byte Ed25519 signature verification (#158).
+- **Discovery, routing & cold `offpeak`** — Normalized capability aliases such as `tool_use` in `registryModels`, demoted `~`-prefixed router aliases behind pinned IDs on tie-break, parsed OpenRouter `supported_parameters`, stripped leading `~` from `originProvider`, and surfaced public unauthenticated plan schedules on cold zero-key `offpeak` / `kosha_offpeak_status` when not `--mine` / when `includeUncallable` (#158).
+- **Proxy security, streaming & CLI polish** — Checked `requireOperatorToken` before `bodyLimit`, stripped IPv6 brackets from `bindHost`, shared `redactRequestSecrets` across proxy and Anthropic stream errors, required `descriptor?.subscriptionPlan === true` for `isEffectivePlanBilled`, counted `thinking`/`document` blocks in input token estimates, deduplicated `attemptChain` no-credential entries, returned HTTP `499` on client/shutdown abort without poisoning circuit breakers, added `AbortSignal` listener cleanup in `registryWatchDiscovery`, guarded SSE `enqueue`/`close`, aligned `showSplash()` borders, and set `engines.node` to `>=22.12.0` (#158).
+
+### Changed
+
+- **Dependencies & CI** — Upgraded `hono` (`4.13.23` → `5.0.3`, #143), `@hono/node-server` (`2.1.11` → `2.1.13`, #141), SHA-pinned GitHub Actions (`setup-node` `v7.2.0`, `codeql-action` `v4.39.7`, `action-gh-release` `v3.1.0`, #152), and dev toolchain updates (`@biomejs/biome` `2.6.11`, `@types/node` `26.6.12`, `typescript` `7.1.2`, `vite` `8.4.4`, #155).
+
+## [1.21.0] — 2026-12-27
+
+### Added
+
+- **Supply-chain trust & verification** — Added `kosha doctor --verify-trust [--json]`, deterministic zero-dependency CycloneDX 1.5 SBOM generation (`scripts/generate-sbom.mjs`, attached to GitHub Releases as `sbom.cdx.json`), OpenSSF Scorecard workflow, multi-arch `ghcr.io/sriinnu/kosha` Docker image (`Dockerfile` + `.dockerignore`), OpenAPI 3.1.0 spec (`docs/openapi.yaml`), and `docs/litellm-migration.md` (#150, #151).
+- **Polite opt-out CLI nudge & quickstarts** — Added `kosha nudge [off|on|status]` (TTY-only, 5-run threshold, 30-day cooldown, permanent opt-out via `kosha nudge off`, `KOSHA_NO_NUDGE=1`, `DO_NOT_TRACK=1`, CI vars, or `"nudge": false` in `~/.kosharc.json`) and upgraded `README.md` top-of-fold with trust badges, 5-second `npx` commands, 1-click MCP snippets, and Python OpenAI SDK quickstart (#149).
+- **Windows CI coverage** — Added `test (windows, node 24)` to `.github/workflows/ci.yml` (#150).
+
+### Fixed
+
+- **Discovery error redaction** — `BaseDiscoverer.fetchJSON` now extracts outbound opaque credentials from auth headers (including scheme-stripped tokens) and credential URL query parameters, redacts both raw and URL-encoded forms before truncating HTTP error bodies, and redacts caught network/transport error messages while preserving errno `.code` (#147, #148).
+- **Windows path normalization** — Normalized `~/` and `~\` expansion via `path.join` in `src/catalog-source.ts` and cross-platform XDG assertions in `test/credentials/resolver.test.ts` (#150).
+
+## [1.20.0] — 2026-12-25
+
+### Added
+
+- **Discovery** — Kunavo chat models from the authenticated catalog or models.dev when no key is configured (#138).
+- **Off-peak plan discount schedules & `kosha:plan` routing** — Curated UTC quota discount schedules for Alibaba Token Plan (global & CN: `0.4×` night discount on `auto`, `qwen3.8-max`, `qwen3.8-flash`; `0.5×` off-peak on DeepSeek v4 models), Z.AI Coding Plan (`0.5×` outside Mon–Fri 14:00–18:00 UTC+8), Zhipu AI / BigModel Coding Plan (`0.5×` outside Mon–Fri 14:00–18:00 UTC+8), and MiniMax Token Plan (global & CN: `0.5×` daily 23:00–09:00 UTC+8 on `chat` `minimax-*` models). Kimi For Coding has no time-of-day discount and stays unscheduled. Adds `PlanDiscountSchedule` on `ModelCard` / `DiscoveryModelV1`, `CheapestModelOptions.at`, `kosha:plan[offpeak,...]` proxy routing, `kosha offpeak`, `Quota` column in `cheapest`, `Plan Discount:` lines in `model`, and MCP `kosha_offpeak_status` (plus `planDiscount` / `scheduleStatus` on sibling tools) (#144).
+
+### Fixed
+
+- **Alibaba Token Plan discovery** — Merged same-mode `models.dev` capabilities (`vision`, `reasoning`, `structured_output`) onto live plan cards while stripping `free_tier`, `catalog_only`, and `subscription_plan`; avoided duplicating generic `"audio"` with `speech_to_text`/`text_to_speech`; inherited `deprecationDate`, `replacedBy`, and `dimensions` without hiding live API cards; switched ASR matching to delimiter-bounded token check (#144).
+- **Schedule math & proxy routing** — Fixed midnight-wrapping UTC weekday evaluation, failed closed on invalid dates, guarded `MAX_DATE_MS` and subnormal multipliers, made `activePlanMultiplier()` O(1), added shared `resolvePaygScheduleDiscount()`, preserved explicit `provider/model` pinning across regions, skipped failing providers per request to avoid failover starvation across `MAX_FETCHES`, allowed live-verified prefix-exclusive shared plan keys (`sk-sp-`, `sk-kimi-`) under spend budgets, aligned `planRefusedSharedKey` across all 3 proxy handlers, and demoted deprecated plan models (#144).
+- **CLI & MCP** — Added `--mine`, `--include-unpriced`, `--ci`, and `--fail-on-warning` to `BOOLEAN_FLAGS`, fixed heterogeneous `peakWindows` formatting and table column widths, short-circuited `ensureDiscovered` on already-populated registries, and validated boolean arguments plus `accessFields` on `kosha_offpeak_status` (#144).
+
+## [1.19.0] — 2026-12-18
+
+### Added
+
+- OpenCode Zen and Go discovery, subscription-aware billing and Chat Completions routing. Use `kosha opencode --json` or `listOpenCodeModels()` to list local OpenCode models separately.
+
+### Fixed
+
+- **Discovery** — models.dev prices now use the published context thresholds, including multiple bands and their explicit cache-write prices. The legacy 200K rate is used only when no usable context tier exists.
+
+## [1.18.3] — 2026-12-15
+
+### Fixed
+
+- The MCP server finishes writing pending JSON-RPC replies when a piped client closes stdin. Slow readers now receive complete responses, including large `tools/list` results.
+- Updated the Hono server packages and development tools in the lockfile.
+
+## [1.18.2] — 2026-12-12
+
+### Fixed
+
+- Proxy budget checks count all requested completions and native Anthropic tool inputs and results. An interrupted embeddings or non-streaming Messages body returns HTTP 502. Embedding reads keep their upstream timeout until the body finishes.
+- Catalog switches isolate price history by mode and local file path. Refreshing one provider preserves other providers' accepted price holds.
+
+## [1.18.1] — 2026-11-25
+
+### Fixed
+
+- **Cache/manifest false-positive unblock (`src/security.ts`)**: narrowed Perplexity credential matching to `/\bpplx-[A-Za-z0-9]{32,}/` so real model ID `pplx-decider-flash-latest` no longer triggers false-positive `credential_leak` rejection on `providers_all.json` and `registry.json`.
+- **Upstream secret redaction & Anthropic SSE error handling (`src/proxy.ts`, `src/wire-anthropic.ts`)**: redacted non-OK upstream response bodies across OpenAI chat, Anthropic chat, `/v1/embeddings`, and `/v1/messages` plus streamed Anthropic `error` frames; stopped emitting synthetic `finish_reason: "stop"` chunks after SSE error events; rejected JSON arrays in `parseToolArguments`.
+- **Direct pricing & freshness (`src/enrichment/direct-pricing.ts`, `src/discovery/direct-pricing-parse.ts`, `src/enrichment/litellm.ts`, `src/enrichment/catalog.ts`, `src/registry-runtime.ts`)**: ran `DirectProviderPricingEnricher` before `LiteLLMEnricher`, let live provider prices update stale base rates (and `kosha enrich` refresh stale non-live catalog rates), fixed Vercel `request` / `web_search` 1K-unit scaling, prevented LiteLLM origin prices from leaking onto reseller proxy rows, kept `seed`-priced API cards attributed accurately (`static-seed` / `litellm`), synced LiteLLM capability additions to `rawCapabilities`, and fixed `structured_output` vs false `reasoning` inference in `trustedCapabilitiesForModel`.
+- **Quarantine & cache isolation (`src/manifest-merge.ts`, `src/catalog-source.ts`)**: checked `originPricing` collapse to `$0` when proxy pricing is absent and hash-scoped `local` catalog cache keys by resolved `KOSHA_CATALOG_FILE` path.
+- **Cost math, ledger & proxy resilience (`src/cost.ts`, `src/pricing-resolve.ts`, `src/tally.ts`, `src/mcp-server.ts`, `src/resilience.ts`, `src/provider-catalog.ts`, `src/proxy.ts`, `src/server.ts`)**: deduplicated monthly `KOSHA_LEDGER_PATH` reads, preserved `serviceTier` scaling on long-context bands, aligned `$0` cache-read fallback in `tally.ts`, added `reasoning_tokens` & `cache_write_1h_tokens` support to `kosha_estimate_cost`, allowed `CircuitBreaker.onSuccess()` recovery from `"open"` state, fixed `cohere` (`/v1/chat/completions`) and `thinkingmachines` (`wire: "anthropic"` + path), wrapped `runWithBudgetLock` spend reads in fail-closed `503` handling, recorded final `429` / `401` / `403` proxy outcomes uniformly, isolated `bootStatus` per `createServer()` instance, and validated `GET /api/roles?mode=`.
+- **CLI & Vertex OAuth hardening (`src/cli.ts`, `src/cli-commands.ts`, `src/cli-format.ts`, `src/cli-cmd-model.ts`, `src/cli-pricing-detail.ts`, `src/discovery/vertex.ts`, `src/discovery/modelsdev-catalog.ts`, `src/enrichment/litellm-catalog.ts`, `src/discovery/snapshot-catalog.ts`)**: prevented boolean flags (`--json`, `--pricing`, `--refresh`, etc.) from consuming positional commands/args, honored `--refresh`/`--force` in `kosha discover`, fixed ANSI-aware right-aligned `renderTable`, distinguished `"unit"` vs `"free"` and public catalog vs `"local"`, surfaced `serviceTiers`/warnings/unit rates in `kosha model`, and added `redirect: "error"` + timeout on catalog/OAuth fetches.
+
+## [1.18.0] — 2026-11-25
+
+### Added
+
+- **Direct provider pricing extractor & fallback enricher** (`provider-live`, `"provider-api"` witness): extracts inline model pricing directly from provider responses (`Together`, `OpenRouter`, `Vercel`) and falls back in `community` mode only when public catalogs lack pricing or a provider witness.
+- **Registry secondary indexes (`src/registry-index.ts`)**: $O(1)$ lookups with coherence validation on provider model arrays, pre-indexed `CITED_RELEASES`, and `WeakMap`-grouped LiteLLM seeds; fixes `"provider/alias"` resolution (e.g. `anthropic/opus`).
+- **Additional proxy endpoints & multi-capability selectors**: added `POST /proxy/v1/embeddings` and native `POST /proxy/v1/messages` (with SSRF allowlist, atomic budget reservation lock, `CircuitBreaker` failover on `5xx`/`429`/non-final `401`/`403`, and SSE usage reconciliation), plus multi-capability filters (`kosha:cheapest[vision,tool_use,128k]`) and Anthropic `cache_control` / `thinking` preservation in `wire-anthropic.ts`.
+- **Expanded MCP surface**: added 5 tools (`kosha_compare_models`, `kosha_estimate_cost`, `kosha_pricing_anomalies`, `kosha_list_providers`, `kosha_refresh_registry`) and MCP resources (`kosha://snapshot`, `kosha://providers`, `kosha://anomalies`).
+- **Anomaly & CLI upgrades**: added `GET /api/pricing-anomalies`, surfaced anomalies in `kosha doctor`, unified sub-cent `formatPrice`, extended `ModelPricing` with `currency` and `serviceTiers`, added CLI `--flag=value` / `-h` / `-v` / `--` support, and added `package.json` subpath `exports` (`./registry`, `./types`, `./cost`, `./proxy`, `./security`, `./pricing-resolve`, `./discovery-contract`).
+
+### Fixed
+
+- Preserved unscoped providers, `credential_stamps`, manifest holds, and `providers_all` cache TTLs across scoped `refresh(provider)` runs; invalidated dropped per-provider cache entries.
+- Eliminated OpenAI Responses API double-billing of `input_tokens_details.cached_tokens` and `output_tokens_details.reasoning_tokens` in `tally.ts` and `cost.ts`, and stopped LiteLLM reseller rates from polluting `originPricing`.
+- Stripped stale `"free_tier"` tags when quarantine holds or curated price layers restore non-zero pricing.
+- Hardened daemon security & freshness: fail-fast on non-loopback binds without `KOSHA_PROXY_TOKEN` (unless `KOSHA_ALLOW_UNAUTHENTICATED=1`), kept `Host` validation active unless `KOSHA_ALLOWED_HOSTS=*`, 5-minute in-memory catalog TTLs, optional `KOSHA_AUTO_REFRESH_MS` background refresh, `drainPendingLedgerWrites()` on shutdown, strict MCP JSON-RPC validation (`-32600`/`-32602`), and secret redaction across health snapshots and doctor output.
+- Upgraded `rerank` mode classification (`cohere`, `nvidia`, `litellm`), OpenAI (`transcribe`, `sora`, `moderation`, `gpt-5`/`gpt-6`, `o3`/`o4`), Google (`imagen`, `veo`, `lyria`), OpenRouter, and Cohere OpenAI-compatible transport alignment.
+
+## [1.17.1] — 2026-11-19
+
+### Documentation
+
+- The npm README now covers `kosha newest`, cited cache pricing and `kosha_newest_models` (#113).
+- Release steps moved out of the README into the [release runbook](https://github.com/sriinnu/kosha-discovery/wiki/Release-Runbook), which now describes the staged npm flow (#114).
+
+## [1.17.0] — 2026-11-17
+
+### Added
+
+- **Cache prices by lifetime.** `pricing.cacheWrites` lists one write price per cache lifetime: Anthropic 5m and 1h, OpenAI 30m and 12h. `cacheWriteBilling: "as-input"` marks the providers that bill a cache write at the input price (DeepSeek, xAI, z.ai, Google, Kimi's 5m), so a catalog's write price of 0 no longer reads as free.
+- **Long-prompt rates.** `pricing.bands` holds the higher rates that bill the whole request once a prompt passes a size line: gpt-6.2 over 272K, Haiku 5.5 over 100K, Grok from 200K, Gemini 3.1 Pro over 200K, MiniMax M3 over 512K. Cost math counts cached tokens toward the line.
+- **Dated price changes.** `pricing.changes` and `pricingValidUntil`: Gemini 4 Carbon and Argon double on 2026-12-01 (Pacific), and Gemini 3.x Flash on 2027-01-01. A snapshot taken before the date still bills the new price after it.
+- **First-party prices cited to the provider's page** (Anthropic, OpenAI, Google, xAI, MiniMax, z.ai, DeepSeek, Moonshot, Alibaba; checked 2026-11-17). Each priced row has `pricing.citation`. A cited price passes the price quarantine only where it matches kosha's own table, so a row that merely claims a citation is still held.
+- **`kosha newest`** (alias `new`) and MCP `kosha_newest_models`: the newest models, newest first, on the maker's own route. A model no catalog dates is dated by another route, then by the provider's changelog, then by the day kosha first saw it (new `firstSeenAt`).
+- **`kosha model <id>`** shows cache tiers, long-prompt rates, the next price change, the price source and the release date.
+
+### Changed
+
+- **Catalog cache rates are checked.** These are dropped as unknown: a read above input; a write below input (0 included) or above 2.5x input; a 1h write below input, below the short write, or above 4x input. Real examples dropped: OpenRouter's kimi-k3 write (15.6x input) and OpenRouter's Gemini storage fee filed as a write price.
+- **A bare model id resolves to its maker.** `kosha model grok-4.7` goes to xAI, `kimi-k3` to Moonshot, not to a reseller that tags itself as origin. `provider/model` works too.
+
+## [1.16.1] — 2026-11-15
+
+### Fixed
+
+- **A cache written under other keys is rediscovered, not trusted.** Every kosha on a machine shares `~/.kosha/cache`. An MCP server launched by a GUI app has no shell env, so it wrote a keyless cache, and for the next 24h the keyed CLI and agents read every route as needing a key: `cheapest --mine` came back empty, and MCP said nothing was callable. The other way round, a keyless reader was told a keyed route was callable. Discovery now records which credential each provider was listed with (its source and env var name, never the key), and a cache read under a different set is rediscovered. A cache from 1.16.0 or earlier is rediscovered once.
+
+## [1.16.0] — 2026-11-14
+
+### Changed
+
+- **MCP returns routes you can call.** `kosha_cheapest_model` and `kosha_ranked_routes` rank only routes kosha can call now: a key the provider accepted, or a provider that needs no key and answered. An agent acts on row one, and row one used to need a key the user didn't have. `include_uncallable: true` restores the full list. When a cheaper route needs a key, `kosha_cheapest_model` returns it as `cheapestOverall`, with `toCall` naming the env var. When nothing is callable, the list is empty and `message` says so.
+- **The proxy tries callable routes first.** Routes on a refused key (served from the last good cache) or a Claude subscription token used to rank first and fail at send time. A refusal is read from the provider's status (401/403, or a 400 naming the key), so a timeout or a 5xx leaves a working key callable, just unchecked.
+
+### Added
+
+- Every match and ranked route says whether you can call it: `callable`, `credentialSource`, `keyVerified` (a list that needs a key answered with it; never for OpenRouter or Vercel, which list publicly) and `uncallableReason` (`no-key`, `key-refused`, `subscription-oauth`, `unreachable`). This covers the library, `--json`, HTTP and the v1 discovery plane (`callable`).
+- `callableOnly` for `cheapestModels` and `rankedRoutes`, applied before `limit`; `registry.routeAccess(provider)`; `providerAccess` and `routeAccessHint` exports.
+- CLI: a Key column on `cheapest` and `ranked`, a callable count, and `--mine`.
+- HTTP: `GET /api/models/cheapest?callable=true`. Without it, `cheapest` is still the market's cheapest route, as in 1.x.
+
+## [1.15.1] — 2026-11-14
+
+### Fixed
+
+- The npm description and `SKILL.md` said 22 subscription plans; there are 21.
+  A test now derives the provider and plan counts from the catalog and checks
+  them against README, `package.json`, `server.json` and `SKILL.md`.
+- The Model Check Action failed with `kosha: not found` when run inside
+  kosha's own checkout; npx now runs from `$RUNNER_TEMP` (#104).
+
+## [1.15.0] — 2026-11-14
+
+Fixes from an independent review of the whole codebase.
+
+### Fixed
+
+- A price the manifest merge quarantines is now the price kosha itself uses. Before, the hold lived only in `registry.json`: `cheapest`, the MCP tools, the proxy and the budget all used the suspect fresh rate. The held price and the `pricing_quarantined`, `pricing_sources_disagree` and `pricing_single_source` tags are copied back into memory and the cache.
+- A cache hit (`kosha list` and friends) no longer rewrites the manifest. Each one counted as a discovery pass, so 15 runs dropped a model meant to survive 14 discoveries, and it reset price holds.
+- Negative, NaN and infinite rates are dropped at discovery and when a registry is loaded. A negative price ranked first in `cheapest` and wrote a negative ledger row that erased the month's budget. A request row now never counts below $0.
+- Budget env vars are parsed strictly. `0` used to mean "no budget", `$50` too, and `1,000` meant $1. Now `0` means nothing paid, and anything that isn't a plain amount stops `kosha serve` and makes the proxy answer `503`.
+- A tenant cap applies to requests without a tenant tag (they share an `untagged` bucket).
+- Streamed requests record real usage: the proxy asks for `include_usage` and hides that chunk from callers who didn't. They were all recorded at a 512-output-token guess. The input estimate now counts tool definitions, earlier tool-call arguments and images.
+- Failover no longer sends a shared env var's key, and the prompt, to a sibling region that never accepted it (seen with `MOONSHOT_API_KEY` going to `api.moonshot.cn`).
+- A plan that refuses a borrowed pay-as-you-go key with `401`/`403` fails over to the paid route.
+- The proxy uses `providers.<id>.apiKey` from config, like discovery does, and never forwards a Claude subscription OAuth token.
+- Moonshot, MiniMax, LM Studio and vLLM requests go to `/v1/chat/completions`; they went to `/chat/completions` and 404ed.
+- MiniMax's China Token Plan now points at `api.minimaxi.com`, like every other MiniMax China entry, instead of `api.minimax.cn`.
+- The proxy accepts `[::1]` for a local runtime.
+- Quarantine checks every rate that bills or ranks, not only input, output and cache. An image price falling 99.9% went straight through.
+- A billed rate cut to under 1% of the last one is held like a $0 rate: waiting doesn't release it.
+- A cache rate a catalog reports as `0` keeps its last real value, and the cost of a $0 cache read on paid input is estimated, not taken as free.
+- Only kosha's own cited price schedules skip quarantine. Any row with a `schedule` field used to, including one from a snapshot or a local file.
+- A held price applies even when the manifest write fails (lock timeout, full disk), and an unreadable manifest falls back to its newest `.bak` instead of dropping every price baseline.
+- A model missing from discovery keeps its price baseline for 30 days, not 14 runs (about 15 hours on an hourly loop).
+- While a price is held or its sources disagree, kosha routes and budgets on the highest rate any source reports. The `pricing_sources_disagree` flag used to change nothing.
+- A price can no longer walk down in steps under the quarantine threshold. Each move was compared only with the last accepted price, so three 74% cuts took $10 to $0.18 unchecked. Now the input and output rates are also compared with an anchor, the highest price accepted in the last 30 days. Under half of it, or over 4×, is held. One real 50% cut still goes straight through.
+- A move back up toward the anchor is taken at once, even past the threshold. A wrong low price that got in used to be protected by its own hold.
+- The first run seeds the anchor, so a fresh install's second refresh is already checked.
+- The weekly snapshot gets the same price quarantine, judged against the last published one. It seeds `pinned` users, the outage fallback and first runs, and was published raw, so one bad catalog week reached them unchecked. A suspect cut is published at the previous price and listed in the release notes; a rise goes out at once. A held collapse is released with the workflow's `accept` input.
+
+- The weekly snapshot is signed (Ed25519, `kosha-latest.json.sig`), and kosha refuses a snapshot from the default URL whose signature doesn't verify. A mirror can pin its own key with `KOSHA_SNAPSHOT_PUBKEY`.
+- `kosha discover --json` printed a progress line before the JSON, so piping it to `jq` failed.
+- Every other `--json` query command (`list`, `search`, `model`, `routes`, `providers`) printed its "Loaded N models from cache" line to stdout before the JSON. Status lines now go to stderr.
+- A model past its sunset date is treated as retired. Catalogs often keep it `deprecated` after the date, so `cheapest`, routing and the proxy still offered it, and `kosha routes` could mark a shut-down route (for example Bedrock's Claude Sonnet 4) as preferred. `routes` now marks those rows `x`.
+- Vercel's speech, transcription and realtime models are `audio`, and its evaluation models are `judgment`. They were all `chat`, and their per-second prices read as $0.00 per token, so transcription models topped `kosha cheapest --mode chat`.
+- `kosha doctor` says "sunset 75d ago" instead of "sunsets in -75d", opens the lifecycle section with counts, and lists the 25 most urgent (`--json` keeps every row). A provider kosha has never called shows under "no calls yet" instead of "ok, reliability=100%".
+- One streamed request the provider rejects with `400` (a bad `temperature`, say) no longer stops kosha asking that provider for stream usage until restart. Only a `400` that goes away without `stream_options` means the provider refuses it.
+- A cache-write, image or audio rate a catalog reports as `0` keeps its last real value in memory too, not only in `registry.json`, so routing and the budget use it.
+- A snapshot reader (pinned mode, the outage fallback, first runs) no longer gets models the last weekly run didn't see. The gate keeps them for 30 days as price baselines only.
+- The snapshot workflow stops instead of publishing ungated prices when it can't download or parse the previous snapshot, or when that snapshot's signature doesn't verify. Only a missing release counts as the first snapshot.
+- The snapshot gate logs which `accept` refs actually matched a held price, and names the ones that didn't.
+- `kosha registry accept OpenRouter/…` finds the model; provider ids are matched in lower case.
+- `BudgetConfigError` is exported, so library callers can tell a bad budget apart.
+
+### Added
+
+- `kosha registry accept <provider>/<model>` accepts the exact rates quarantine is holding, once you've checked them. It replaces moving `registry.json` aside, which cleared every hold at once.
+
+### Tests
+
+- Tests can't reach the network or see your shell's provider keys. The suite was making real requests to models.dev.
+- New tests fail when the SSRF allowlist, the loopback-only rule or the ledger fail-closed path is removed. Before, you could delete any of the three and the suite still passed.
+
+## [1.14.0] — 2026-11-12
+
+### Added
+
+- Subscription plans are providers now: 22 "token plans" and "coding plans" from 12 vendors (Alibaba Token Plan and Coding Plan, Kimi For Coding, Z.AI and Zhipu Coding Plan, MiniMax Token Plan, Xiaomi, StepFun Step Plan, Tencent, Volcengine Ark, SCNet, Umans, KUAE). A plan serves from its own host, and often lists models pay-as-you-go doesn't: Alibaba's `qwen4-max-preview` shipped on Token Plan only. One table, `src/subscription-plans.ts`, generates each plan's catalog entry, discoverer and catalog mapping.
+- A plan is listed only when a key resolves for it. Without one, its models stay price-only rows in `catalog-only.json`, and kosha doesn't prompt for a key.
+- A plan's models carry no per-token price, $0 or otherwise; the subscription pays. Under a budget they count as $0 extra. `cheapest` lists them in their own "Included in your plans" group (CLI, `--json`, MCP `includedInPlans`, HTTP), never ranked as free. For a named model, the proxy tries a plan route you hold before the pay-as-you-go one.
+- The proxy speaks the Anthropic Messages wire to any provider whose descriptor declares it, which MiniMax's plan needs.
+- `kosha update` marks a provider whose key was rejected with `!` and the provider's error, and `kosha doctor` has a Credentials section (also in `--json`). Before, a rejected key printed the same green tick as a working one, and the models silently came from the public catalog or an old cache.
+
+### Changed
+
+- A key in an env var several providers read (`QWEN_API_KEY`, `KIMI_API_KEY`, `ZAI_API_KEY`, `MINIMAX_API_KEY`…) goes to whichever of them accepts it. Key shapes rule hosts out first (`sk-sp-` is never Alibaba pay-as-you-go, `sk-kimi-` is only Kimi For Coding). A sibling's refusal is quiet, and a key every reader refuses is reported once, naming each host. Plans whose model list can't test a key read only their dedicated env var. `KOSHA_PLAN_KEY_PROBE=off` keeps every plan to its dedicated var.
+- The fallback credential path reads the same env vars, with the same rules, as the credential resolver.
+
+### Fixed
+
+- A plan key in `QWEN_API_KEY` was sent to pay-as-you-go DashScope, rejected, and the plan's models never appeared.
+- A China-region key under a shared name (moonshot.cn in `KIMI_API_KEY`, SiliconFlow's international key read by `siliconflow-cn`) produced a rejected-key failure on the other region's host.
+- Live cards on a plan no longer pick up a pay-as-you-go price from LiteLLM.
+- "Set QWEN_API_KEY to enable…" no longer appears when that var is set and its key went to a plan.
+
+### Security
+
+- `hono` 4.13.13 → 4.13.18. The one advisory here that reaches kosha is GHSA-39q9-qp46-w8xg: `bodyLimit()` kept every chunk of a request body in memory, so a body sent in tiny chunks could exhaust it, and `kosha serve` uses `bodyLimit`. The release also fixes `mount()`, `RegExpRouter`, `validator`, `css` and `csrf` advisories (GHSA-4m76-xfj5-7975, GHSA-h7mg-cq63-vhpq, GHSA-4h7h-rv7c-7m2v, GHSA-92p4-j3wq-jmqx, GHSA-3gg2-335m-rxc6, GHSA-h25j-2p75-qj33, GHSA-46wx-v44x-9hh2), which kosha doesn't use.
+- 4.13.18 is a day old, under the 7-day `minimumReleaseAge`, so `hono` alone is exempted in `pnpm-workspace.yaml` for this fix. Before taking it I checked it by hand: published by GitHub Actions with SLSA provenance, its `gitHead` is the commit of the signed `v4.13.18` tag, and it has no install scripts. The exemption comes out on 2026-11-18.
+- `@hono/node-server` 2.1.5 → 2.1.6: a backslash in the request path no longer reaches the app as `/` (GHSA-jpvv-r467-5p4w), plus two `upgradeWebSocket` fixes kosha doesn't use (GHSA-7v5p-43qr-wch5, GHSA-qv5m-9pm6-hqp3).
+- Dev dependencies: biome 2.6.5, vitest 5.1.0, vite 8.3.6, @types/node 26.6.6.
+- CI actions: pnpm/action-setup v6.1.1 and github/codeql-action v4.39.3, each pinned to the commit its tag names.
+
 ## [1.13.0] — 2026-11-04
 
 ### Added

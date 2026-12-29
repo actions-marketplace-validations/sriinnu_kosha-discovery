@@ -12,6 +12,10 @@ on:
         required: false
         default: "data/kosha-latest.json"
         type: string
+      accept:
+        description: "Comma-separated provider/model refs whose held price you checked and want released (e.g. openai/gpt-6.1-sol)."
+        required: false
+        type: string
   schedule:
     - cron: "0 6 * * 1"
 
@@ -40,12 +44,12 @@ jobs:
           persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413  # v6.1.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
         with:
           version: 10.33.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -108,6 +112,60 @@ jobs:
           else
             pnpm run autofetch:once -- --output "$OUTPUT_PATH" |& tee -a "$OBS_LOG"
           fi
+
+      # The snapshot seeds `pinned` users, the catalog-outage fallback and first
+      # runs, so it gets the same price quarantine as a local manifest, judged
+      # against the last published snapshot: a suspect move is published at the
+      # previous price and listed in the release notes. Runs before validation
+      # and the checksum, so both cover what is actually published.
+      - name: Gate prices against the published snapshot
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SNAPSHOT_ACCEPT: ${{ github.event.inputs.accept }}
+        run: |
+          set -euo pipefail
+          # The previous snapshot lives on the `snapshot-latest` release rather
+          # than in git, so the weekly refresh adds nothing to the repo history.
+          # Only a release or asset that doesn't exist means "first snapshot".
+          # Any other failure (rate limit, 5xx, network) stops the run: judged
+          # against nothing, the gate would take every price and drop every hold.
+          COMMITTED_PATH="$RUNNER_TEMP/previous-snapshot.json"
+          PREVIOUS_SIG_PATH="$RUNNER_TEMP/previous-snapshot.json.sig"
+          rm -f "$COMMITTED_PATH" "$PREVIOUS_SIG_PATH"
+          if ASSETS=$(gh release view snapshot-latest --json assets --jq '.assets[].name' 2>"$RUNNER_TEMP/view.err"); then
+            if grep -qx "kosha-latest.json" <<<"$ASSETS"; then
+              gh release download snapshot-latest --pattern "kosha-latest.json" --output "$COMMITTED_PATH" --clobber
+              # A signed baseline must verify before it's trusted; the gate
+              # carries its rows into a snapshot this run signs.
+              if grep -qx "kosha-latest.json.sig" <<<"$ASSETS"; then
+                gh release download snapshot-latest --pattern "kosha-latest.json.sig" --output "$PREVIOUS_SIG_PATH" --clobber
+                export SNAPSHOT_PREVIOUS_SIG="$PREVIOUS_SIG_PATH"
+              else
+                echo "::error::snapshot-latest has kosha-latest.json without kosha-latest.json.sig; refusing unsigned baseline"
+                exit 1
+              fi
+              echo "comparing against the published snapshot-latest asset" >> "$OBS_LOG"
+            else
+              echo "snapshot-latest has no kosha-latest.json yet; first snapshot" >> "$OBS_LOG"
+            fi
+          elif grep -qi "release not found" "$RUNNER_TEMP/view.err"; then
+            echo "no published snapshot to compare against yet" >> "$OBS_LOG"
+          else
+            cat "$RUNNER_TEMP/view.err" >&2
+            echo "::error::could not read snapshot-latest; refusing to publish ungated prices"
+            exit 1
+          fi
+          echo "COMMITTED_PATH=$COMMITTED_PATH" >> "$GITHUB_ENV"
+          HELD_PATH="$RUNNER_TEMP/held-prices.md"
+          echo "HELD_PATH=$HELD_PATH" >> "$GITHUB_ENV"
+          # The health guard judges what discovery returned, before the gate
+          # carries forward rows a thin run dropped.
+          RAW_PATH="$RUNNER_TEMP/raw-snapshot.json"
+          cp "$OUTPUT_PATH" "$RAW_PATH"
+          echo "RAW_PATH=$RAW_PATH" >> "$GITHUB_ENV"
+          node scripts/snapshot-gate.mjs "$OUTPUT_PATH" "$HELD_PATH" "$COMMITTED_PATH" |& tee -a "$OBS_LOG"
 
       - name: Validate snapshot schema
         id: validate
@@ -359,17 +417,8 @@ jobs:
           # data most consumers get anyway. So the guard now asks the question
           # that actually matters: is this snapshot healthy, and is it not a
           # material regression on the one already committed?
-          # Compare against the last published snapshot. It lives on the
-          # `snapshot-latest` release rather than in git, so the weekly refresh
-          # does not add megabytes to the repo's history every Monday.
-          COMMITTED_PATH="$RUNNER_TEMP/previous-snapshot.json"
-          if gh release download snapshot-latest --pattern "kosha-latest.json" \
-               --output "$COMMITTED_PATH" --clobber 2>/dev/null; then
-            echo "comparing against the published snapshot-latest asset" >> "$OBS_LOG"
-          else
-            rm -f "$COMMITTED_PATH"
-            echo "no published snapshot to compare against yet" >> "$OBS_LOG"
-          fi
+          # Compare against the last published snapshot, downloaded by the gate
+          # step above.
           export COMMITTED_PATH
           DECISION="$(node --input-type=module <<'NODE'
           import { readFile } from "node:fs/promises";
@@ -378,7 +427,7 @@ jobs:
           const MIN_PROVIDERS = 10;
           const MAX_SHRINK = 0.2; // refuse a snapshot >20% thinner than the current one
 
-          const fresh = JSON.parse(await readFile(process.env.OUTPUT_PATH, "utf8"));
+          const fresh = JSON.parse(await readFile(process.env.RAW_PATH || process.env.OUTPUT_PATH, "utf8"));
           const authed = fresh.providers.filter((p) => p.authenticated === true).length;
           const withModels = fresh.providers.filter((p) => (p.models?.length ?? 0) > 0).length;
           const reasons = [];
@@ -448,6 +497,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KOSHA_SNAPSHOT_SIGNING_KEY: ${{ secrets.KOSHA_SNAPSHOT_SIGNING_KEY }}
         run: |
           set -euo pipefail
           DATED_TAG="snapshot-$(date -u +%Y-%m-%d)"
@@ -459,6 +509,9 @@ jobs:
           mkdir -p "$STAGE"
           cp "$OUTPUT_PATH" "$STAGE/kosha-latest.json"
           cp "$CHECKSUM_PATH" "$STAGE/kosha-latest.sha256"
+          # kosha refuses a snapshot from the default URL without a valid
+          # signature, so an unsigned one is never published.
+          node scripts/snapshot-sign.mjs "$STAGE/kosha-latest.json" "$STAGE/kosha-latest.json.sig"
 
           # Release notes carry what changed since the last published snapshot
           # (downloaded by the guard step above): new models, price changes,
@@ -468,6 +521,7 @@ jobs:
           {
             echo "Model/provider snapshot generated $(date -u +%Y-%m-%dT%H:%M:%SZ) by the scheduled discovery run. Not a code release."
             echo
+            cat "$HELD_PATH" 2>/dev/null || true
             if [[ -f "$PREVIOUS" ]]; then
               node scripts/snapshot-diff.mjs "$PREVIOUS" "$OUTPUT_PATH" || echo "_Diff against the previous snapshot was unavailable._"
             fi
@@ -476,10 +530,10 @@ jobs:
           publish_to() {
             local tag="$1" title="$2"
             if gh release view "$tag" >/dev/null 2>&1; then
-              gh release upload "$tag" "$STAGE/kosha-latest.json" "$STAGE/kosha-latest.sha256" --clobber
+              gh release upload "$tag" "$STAGE/kosha-latest.json" "$STAGE/kosha-latest.sha256" "$STAGE/kosha-latest.json.sig" --clobber
               gh release edit "$tag" --notes-file "$NOTES"
             else
-              gh release create "$tag" "$STAGE/kosha-latest.json" "$STAGE/kosha-latest.sha256" \
+              gh release create "$tag" "$STAGE/kosha-latest.json" "$STAGE/kosha-latest.sha256" "$STAGE/kosha-latest.json.sig" \
                 --title "$title" --prerelease --notes-file "$NOTES"
             fi
           }
@@ -521,6 +575,7 @@ jobs:
         shell: bash
         env:
           GENERATE_OUTCOME: ${{ steps.generate.outcome }}
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
           VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
           CHECKSUM_OUTCOME: ${{ steps.checksum.outcome }}
           SCAN_OUTCOME: ${{ steps.scan.outcome }}
@@ -533,6 +588,7 @@ jobs:
 
           const outcomes = [
             ["generate", process.env.GENERATE_OUTCOME ?? "unknown"],
+            ["gate", process.env.GATE_OUTCOME ?? "unknown"],
             ["validate", process.env.VALIDATE_OUTCOME ?? "unknown"],
             ["checksum", process.env.CHECKSUM_OUTCOME ?? "unknown"],
             ["scan", process.env.SCAN_OUTCOME ?? "unknown"],

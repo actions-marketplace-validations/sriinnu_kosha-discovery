@@ -9,14 +9,95 @@
  * @module
  */
 
+import { createRequire } from "node:module";
 import { type CatalogReport, describeCatalog } from "./catalog-source.js";
+import { degradedHint, truncateReason } from "./cli-commands.js";
 import { CYAN, c, DIM, GREEN, RED, YELLOW } from "./cli-format.js";
 import { extractOriginProvider, matchableModelId } from "./normalize.js";
+import { normalizeProviderId } from "./provider-catalog.js";
+import { redactSecrets } from "./security.js";
+import type { PricingAnomaly } from "./pricing-anomalies.js";
 import type { ModelRegistry } from "./registry.js";
 import type { ModelCard } from "./types.js";
 
+const _require = createRequire(import.meta.url);
+
+interface TrustReport {
+	package: string;
+	version: string;
+	license: string;
+	mcpName: string | null;
+	runtimeDependencies: string[];
+	runtimeDependencyCount: number;
+	catalogMode: string | null;
+	anomalyCount: number;
+	telemetry: false;
+	releaseIntegrity: {
+		signedTags: true;
+		trustedPublishing: "github-oidc-stage-only";
+		provenance: "slsa-v1";
+		sbomAsset: string;
+		releaseUrl: string;
+		verifyCommands: string[];
+	};
+}
+
+/** Build a deterministic, zero-network trust report for the installed Kosha package. */
+export function buildTrustReport(catalog: CatalogReport, anomalyCount: number): TrustReport {
+	const pkg = _require("../package.json") as {
+		name: string;
+		version: string;
+		license?: string;
+		mcpName?: string;
+		dependencies?: Record<string, string>;
+	};
+	const deps = Object.keys(pkg.dependencies ?? {}).sort();
+	return {
+		package: pkg.name,
+		version: pkg.version,
+		license: pkg.license ?? "unknown",
+		mcpName: pkg.mcpName ?? null,
+		runtimeDependencies: deps,
+		runtimeDependencyCount: deps.length,
+		catalogMode: catalog.mode ?? null,
+		anomalyCount,
+		telemetry: false,
+		releaseIntegrity: {
+			signedTags: true,
+			trustedPublishing: "github-oidc-stage-only",
+			provenance: "slsa-v1",
+			sbomAsset: `https://github.com/sriinnu/kosha-discovery/releases/download/v${pkg.version}/sbom.cdx.json`,
+			releaseUrl: `https://github.com/sriinnu/kosha-discovery/releases/tag/v${pkg.version}`,
+			verifyCommands: [
+				`npm audit signatures`,
+				`npm view ${pkg.name}@${pkg.version} dist.attestations --json`,
+				`git tag -v v${pkg.version}`,
+			],
+		},
+	};
+}
+
+function renderTrustReport(report: TrustReport): void {
+	console.log(c(CYAN, "Trust & supply-chain verification"));
+	console.log(`  Package:      ${report.package}@${report.version} (${report.license})`);
+	console.log(
+		`  Runtime deps: ${report.runtimeDependencyCount} (${report.runtimeDependencies.join(", ") || "none"})`,
+	);
+	console.log(`  Telemetry:    none (zero analytics)`);
+	console.log(`  Catalog mode: ${report.catalogMode ?? "unknown"}`);
+	console.log(`  Quarantined:  ${report.anomalyCount} pricing anomaly record(s)`);
+	console.log(`  Release:      ${report.releaseIntegrity.releaseUrl}`);
+	console.log(`  SBOM:         ${report.releaseIntegrity.sbomAsset}`);
+	console.log(c(DIM, "  Verify independently:"));
+	for (const cmd of report.releaseIntegrity.verifyCommands) {
+		console.log(c(DIM, `    $ ${cmd}`));
+	}
+}
+
 interface DoctorFlags {
 	json?: string | boolean;
+	/** Print supply-chain trust & verification report for this installation. */
+	"verify-trust"?: string | boolean;
 	/** CI gate: exit non-zero when any lifecycle finding trips the gate. */
 	ci?: string | boolean;
 	/** Long-form alias for {@link DoctorFlags.ci}. */
@@ -48,6 +129,14 @@ interface DeprecationFinding {
 }
 
 /** Provider health entry surfaced to the operator. */
+/** A provider whose last live listing failed, so its models came from elsewhere. */
+interface CredentialFinding {
+	providerId: string;
+	name: string;
+	reason: string;
+	source?: "catalog" | "cache";
+}
+
 interface HealthFinding {
 	providerId: string;
 	breakerState: string;
@@ -55,6 +144,8 @@ interface HealthFinding {
 	reliabilityScore: number;
 	p95LatencyMs: number | null;
 	timeoutRate: number;
+	/** Calls observed; 0 means kosha has never called this provider. */
+	samples: number;
 }
 
 export async function cmdDoctor(registry: ModelRegistry, flags: Record<string, string | boolean>): Promise<void> {
@@ -70,6 +161,17 @@ export async function cmdDoctor(registry: ModelRegistry, flags: Record<string, s
 	}
 
 	const catalog = await describeCatalog();
+	if (f["verify-trust"]) {
+		const anomalies = await registry.pricingAnomalies();
+		const report = buildTrustReport(catalog, anomalies.length);
+		if (f.json) {
+			process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+		} else {
+			renderTrustReport(report);
+		}
+		return;
+	}
+
 	const scope = parseModelScope(f.model);
 	const scoped = scope ? resolveScope(registry, scope) : undefined;
 	const models = scoped ? scopeModels(registry, scoped) : registry.models();
@@ -84,12 +186,19 @@ export async function cmdDoctor(registry: ModelRegistry, flags: Record<string, s
 		.map((providerId) => projectHealth(registry, providerId))
 		.filter((row): row is HealthFinding => row !== null);
 
+	const credentials = collectCredentialFindings(registry);
+	const anomalies = await registry.pricingAnomalies();
+
 	if (f.json) {
-		process.stdout.write(`${JSON.stringify({ catalog, deprecations, health: healthFindings }, null, 2)}\n`);
+		process.stdout.write(
+			`${JSON.stringify({ catalog, credentials, deprecations, health: healthFindings, anomalies }, null, 2)}\n`,
+		);
 	} else {
 		renderCatalog(catalog);
+		renderCredentials(credentials);
 		renderDeprecations(deprecations);
 		renderHealth(healthFindings);
+		renderAnomalies(anomalies);
 	}
 
 	// CI gate: when `--ci` (or its `--fail-on-warning` alias) is set, fail the
@@ -236,8 +345,10 @@ function gatedFindings(findings: DeprecationFinding[], models: ModelCard[]): Dep
 		const key = family(model.id);
 		routesByFamily.set(key, [...(routesByFamily.get(key) ?? []), model]);
 	}
-	const isDirect = (model: ModelCard): boolean =>
-		model.provider === (model.originProvider ?? extractOriginProvider(model.id) ?? model.provider);
+	const isDirect = (model: ModelCard): boolean => {
+		const origin = model.originProvider ?? extractOriginProvider(model.id) ?? model.provider;
+		return (normalizeProviderId(model.provider) ?? model.provider) === (normalizeProviderId(origin) ?? origin);
+	};
 	const flagged = new Set(findings.map((finding) => `${finding.provider}\u0000${finding.modelId}`));
 
 	return findings.filter((finding) => {
@@ -294,10 +405,51 @@ function projectHealth(registry: ModelRegistry, providerId: string): HealthFindi
 			reliabilityScore: h.reliabilityScore,
 			p95LatencyMs: h.p95LatencyMs,
 			timeoutRate: h.timeoutRate,
+			samples: h.samples,
 		};
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * Providers the last discovery listed without a working live call. Read from
+ * the cached providers, so `doctor` reports it without calling anyone.
+ */
+function collectCredentialFindings(registry: ModelRegistry): CredentialFinding[] {
+	return registry
+		.providers_list()
+		.filter((p) => typeof p.degradedReason === "string" && p.degradedReason.length > 0)
+		.map((p) => ({ providerId: p.id, name: p.name, reason: p.degradedReason as string, source: p.degradedSource }))
+		.sort((a, b) => a.providerId.localeCompare(b.providerId));
+}
+
+function renderCredentials(findings: CredentialFinding[]): void {
+	process.stdout.write(`${c(CYAN, "Credentials")}\n`);
+	if (findings.length === 0) {
+		process.stdout.write(c(DIM, "  Every provider with a key answered its live call.\n\n"));
+		return;
+	}
+	for (const f of findings) {
+		process.stdout.write(`  ${c(YELLOW, degradedHint(f.reason, f.source))}  ${f.providerId}\n`);
+		process.stdout.write(`${c(DIM, `      ${truncateReason(redactSecrets(f.reason))}`)}\n`);
+	}
+	process.stdout.write("\n");
+}
+
+/** Lifecycle rows shown before `doctor` summarises the rest. */
+const LIFECYCLE_ROWS_SHOWN = 25;
+
+function lifecycleTag(f: DeprecationFinding): { tag: string; rank: number; kind: string } {
+	const days = f.daysUntilSunset;
+	if (f.status === "missing") return { tag: c(RED, "missing"), rank: 0, kind: "missing" };
+	if (days !== null && days < 0) return { tag: c(RED, `sunset ${-days}d ago`), rank: 1, kind: "past sunset" };
+	if (f.status === "retired") return { tag: c(RED, "retired"), rank: 2, kind: "retired" };
+	if (days !== null && days <= 14) return { tag: c(RED, `sunsets in ${days}d`), rank: 3, kind: "sunsetting" };
+	if (days !== null && days <= 60) return { tag: c(YELLOW, `sunsets in ${days}d`), rank: 4, kind: "sunsetting" };
+	if (f.status === "deprecated") return { tag: c(YELLOW, "deprecated"), rank: 5, kind: "deprecated" };
+	if (days !== null) return { tag: c(DIM, `sunsets in ${days}d`), rank: 6, kind: "sunsetting" };
+	return { tag: c(DIM, f.status ?? "unknown"), rank: 7, kind: f.status ?? "unknown" };
 }
 
 function renderDeprecations(findings: DeprecationFinding[]): void {
@@ -306,19 +458,22 @@ function renderDeprecations(findings: DeprecationFinding[]): void {
 		process.stdout.write(c(DIM, "  No deprecation signals from any provider catalogue.\n\n"));
 		return;
 	}
-	for (const f of findings) {
-		const days = f.daysUntilSunset;
-		let tag: string;
-		if (f.status === "retired") tag = c(RED, "retired");
-		else if (f.status === "missing") tag = c(RED, "missing");
-		else if (days !== null && days <= 14) tag = c(RED, `sunsets in ${days}d`);
-		else if (days !== null && days <= 60) tag = c(YELLOW, `sunsets in ${days}d`);
-		else if (f.status === "deprecated") tag = c(YELLOW, "deprecated");
-		else if (days !== null) tag = c(DIM, `sunsets in ${days}d`);
-		else tag = c(DIM, f.status ?? "unknown");
-
+	// Most urgent first, stable within a rank; a full catalog has hundreds of
+	// rows, so show the top ones and count the rest.
+	const rows = findings
+		.map((f, i) => ({ f, i, ...lifecycleTag(f) }))
+		.sort((a, b) => a.rank - b.rank || (a.f.daysUntilSunset ?? 0) - (b.f.daysUntilSunset ?? 0) || a.i - b.i);
+	const counts = new Map<string, number>();
+	for (const row of rows) counts.set(row.kind, (counts.get(row.kind) ?? 0) + 1);
+	process.stdout.write(c(DIM, `  ${[...counts].map(([kind, n]) => `${n} ${kind}`).join(", ")}\n`));
+	for (const { f, tag } of rows.slice(0, LIFECYCLE_ROWS_SHOWN)) {
 		const replacement = f.replacedBy ? c(DIM, ` -> ${f.replacedBy}`) : "";
 		process.stdout.write(`  ${tag}  ${f.provider}/${f.modelId}${replacement}\n`);
+	}
+	if (rows.length > LIFECYCLE_ROWS_SHOWN) {
+		process.stdout.write(
+			c(DIM, `  …and ${rows.length - LIFECYCLE_ROWS_SHOWN} more; \`kosha doctor --json\` lists every one.\n`),
+		);
 	}
 	process.stdout.write("\n");
 }
@@ -329,13 +484,36 @@ function renderHealth(findings: HealthFinding[]): void {
 		process.stdout.write(c(DIM, "  No providers in the registry yet — run `kosha discover`.\n"));
 		return;
 	}
+	// A provider kosha has never called has no health to report; "ok, 100%"
+	// would be a claim with no data behind it.
+	const unused = findings.filter((h) => h.samples === 0 && h.available);
 	for (const h of findings) {
+		if (h.samples === 0 && h.available) continue;
 		const tag = h.available ? (h.reliabilityScore >= 0.95 ? c(GREEN, "ok") : c(YELLOW, "degraded")) : c(RED, "open");
 		const p95 = h.p95LatencyMs !== null ? `${h.p95LatencyMs}ms` : "no samples";
 		const reliability = (h.reliabilityScore * 100).toFixed(0);
 		process.stdout.write(
 			`  ${tag}  ${h.providerId.padEnd(14)} ${c(DIM, `reliability=${reliability}%`)}  ${c(DIM, `p95=${p95}`)}\n`,
 		);
+	}
+	if (unused.length > 0) {
+		process.stdout.write(c(DIM, `  no calls yet (${unused.length}): ${unused.map((h) => h.providerId).join(", ")}\n`));
+	}
+	process.stdout.write("\n");
+}
+
+function renderAnomalies(anomalies: PricingAnomaly[]): void {
+	process.stdout.write(`${c(CYAN, "Pricing anomalies")}\n`);
+	if (anomalies.length === 0) {
+		process.stdout.write(c(DIM, "  No >25% unexpected rate shifts recorded.\n"));
+		return;
+	}
+	const recent = anomalies.slice(-10).reverse();
+	for (const a of recent) {
+		const sign = a.deltaPct >= 0 ? "+" : "";
+		const pct = `${sign}${(a.deltaPct * 100).toFixed(0)}%`;
+		const tag = Math.abs(a.deltaPct) >= 0.5 ? c(RED, pct) : c(YELLOW, pct);
+		process.stdout.write(`  ${tag}  ${a.key} (${a.side}.${a.field}: ${a.previous} -> ${a.current})\n`);
 	}
 }
 

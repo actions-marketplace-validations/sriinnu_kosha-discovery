@@ -29,6 +29,7 @@ import {
 import { diffSnapshots, fullSnapshotChanges } from "./registry-delta.js";
 import { registryModels, registryProviderDescriptor } from "./registry-query.js";
 import type { ProviderObservation, RegistryState } from "./registry-state.js";
+import { redactSecrets } from "./security.js";
 import type { ModelCard, ProviderCredentialPrompt } from "./types.js";
 
 /**
@@ -111,34 +112,48 @@ export function registryDiscoveryDelta(
  */
 export async function* registryWatchDiscovery(
 	state: RegistryState,
-	options?: { sinceCursor?: string | null },
+	options?: { sinceCursor?: string | null; signal?: AbortSignal },
 ): AsyncGenerator<DiscoveryDeltaV1, void, void> {
+	const signal = options?.signal;
+	if (signal?.aborted) return;
+
 	const backlog = registryDiscoveryDelta(state, { sinceCursor: options?.sinceCursor ?? null });
 	if (backlog.resetRequired || backlog.changes.length > 0) {
 		// I replay backlog first so watch clients can bootstrap and then switch to live deltas.
 		yield backlog;
 	}
+	if (signal?.aborted) return;
 
 	const queue: DiscoveryDeltaV1[] = [];
 	let notify: (() => void) | undefined;
-	const listener = (delta: DiscoveryDeltaV1) => {
-		queue.push(delta);
+	const wake = () => {
 		notify?.();
 		notify = undefined;
 	};
+	const listener = (delta: DiscoveryDeltaV1) => {
+		queue.push(delta);
+		wake();
+	};
 
 	state.discoveryEventBus.on("delta", listener);
+	signal?.addEventListener("abort", wake, { once: true });
 	try {
-		while (true) {
+		while (!signal?.aborted) {
 			if (queue.length === 0) {
 				await new Promise<void>((resolve) => {
+					if (signal?.aborted) {
+						resolve();
+						return;
+					}
 					notify = resolve;
 				});
 			}
+			if (signal?.aborted) break;
 			const next = queue.shift();
 			if (next) yield next;
 		}
 	} finally {
+		signal?.removeEventListener("abort", wake);
 		state.discoveryEventBus.off("delta", listener);
 	}
 }
@@ -259,6 +274,7 @@ export function registrySerializeModel(state: RegistryState, model: ModelCard): 
 		dimensions: model.dimensions ?? null,
 		maxInputTokens: model.maxInputTokens ?? null,
 		discoveredAt: model.discoveredAt,
+		...(model.firstSeenAt !== undefined ? { firstSeenAt: model.firstSeenAt } : {}),
 		source: model.source,
 		aliases: [...model.aliases],
 		region: model.region ?? null,
@@ -281,6 +297,7 @@ export function registrySerializeModel(state: RegistryState, model: ModelCard): 
 		deprecationDate: model.deprecationDate ?? null,
 		replacedBy: model.replacedBy ?? null,
 		releaseDate: model.releaseDate ?? null,
+		...(model.planSchedule ? { planSchedule: model.planSchedule } : {}),
 	};
 }
 
@@ -313,7 +330,7 @@ export function registryBuildHealthRecord(state: RegistryState, providerId: stri
 		providerId,
 		state: stateLabel,
 		failureCount: breaker.failureCount,
-		lastError: breaker.lastError ?? null,
+		lastError: breaker.lastError ? redactSecrets(breaker.lastError) : null,
 		lastSuccessAt: breaker.lastSuccessTime || provider?.lastRefreshed || null,
 		lastFailureAt: breaker.lastFailureTime || null,
 		latencyClass,
@@ -381,9 +398,14 @@ function catalogCredentialPrompts(state: RegistryState): ProviderCredentialPromp
 
 	for (const descriptor of listProviderDescriptors()) {
 		const provider = state.providerMap.get(descriptor.providerId);
-		if (!providerExecutionCredentialRequired(descriptor) || provider?.authenticated) {
+		// Plans are opt-in: a key turns one on. Prompting every user for 25 plan
+		// keys they never bought would bury the prompts that matter.
+		if (descriptor.subscriptionPlan || !providerExecutionCredentialRequired(descriptor) || provider?.authenticated) {
 			continue;
 		}
+		// "Set QWEN_API_KEY" is wrong advice when it is set: the key went to a
+		// sibling (a plan) or was refused, and `doctor` reports a refusal.
+		if (descriptor.credentialEnvVars.some((name) => process.env[name])) continue;
 
 		const envHint =
 			descriptor.credentialEnvVars.length > 0

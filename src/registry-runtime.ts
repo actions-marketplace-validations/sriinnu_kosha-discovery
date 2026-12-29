@@ -1,92 +1,137 @@
 /**
- * kosha-discovery — Discovery, enrichment, and cache helpers.
+ * kosha-discovery — Discovery orchestration, enrichment, and runtime plumbing.
  *
- * I keep provider discovery and runtime plumbing here so the registry façade
- * can stay small without losing the existing behavior.
+ * Coordinates live provider discovery, enrichment, cache hydration, manifest
+ * merge/quarantine, and delta emission while delegating pure merge rules,
+ * manifest locking, anomaly logging, and cache I/O to focused modules.
  * @module
  */
 
-import { randomBytes } from "crypto";
-import { mkdir, open, readdir, rename, stat, unlink, writeFile } from "fs/promises";
-import { homedir } from "os";
-import { dirname, join } from "path";
-import { catalogCacheKey, loadActiveCatalog, resolveCatalogSource } from "./catalog-source.js";
-import { buildCatalogOnlyRows } from "./discovery/catalog-only.js";
-import { type PriceEvidence, priceAgreement } from "./discovery/price-evidence.js";
-import { applyPriceSchedules } from "./discovery/price-schedules.js";
-import { applyPromoOverrides } from "./discovery/promo-overrides.js";
-import type { DiscoverySnapshotV1 } from "./discovery-contract.js";
-import { DISCOVERY_SCHEMA_VERSION } from "./discovery-contract.js";
+import { catalogCacheKey, loadActiveCatalog, resetLocalCatalogCache } from "./catalog-source.js";
+import * as modelsDevCatalog from "./discovery/modelsdev-catalog.js";
+import * as snapshotCatalog from "./discovery/snapshot-catalog.js";
+import * as directPricing from "./enrichment/direct-pricing.js";
+import * as litellmCatalog from "./enrichment/litellm-catalog.js";
+import { applyManifestHolds } from "./manifest-merge.js";
+import { exportRegistryManifest, readPreviousManifest, resolveManifestPath } from "./manifest-store.js";
+import { sanitizeModelPricing } from "./price-trust.js";
 import { getProviderConfig, getProviderDescriptor, isLocalProvider, normalizeProviderId } from "./provider-catalog.js";
-import { registryDiscoverySnapshot } from "./registry-discovery.js";
+import {
+	applyCuratedPricing,
+	CACHE_KEY_PREFIX,
+	credentialStamp,
+	resolveProviderCredential,
+	saveRegistryToCache,
+} from "./registry-cache.js";
 import type { DiscoveryDependencies, RegistryState } from "./registry-state.js";
 import { StaleCachePolicy } from "./resilience.js";
-import { assertCleanPayload } from "./security.js";
-import type {
-	CredentialResult,
-	DiscoveryError,
-	DiscoveryOptions,
-	Enricher,
-	ModelCard,
-	ProviderDiscoverer,
-	ProviderInfo,
-} from "./types.js";
+import { getSubscriptionPlan } from "./subscription-plans.js";
+import type { CredentialResult, DiscoveryError, DiscoveryOptions, ProviderDiscoverer, ProviderInfo } from "./types.js";
 
-const DEFAULT_CACHE_TTL_MS = 86_400_000;
+export type { PriceAnchor, PricingHold } from "./manifest-merge.js";
+export {
+	applyManifestHolds,
+	citedFieldsMatching,
+	highestRates,
+	isCuratedSchedule,
+	keepReportedSecondaryRates,
+	mergeManifests,
+	PRICE_HOLD_TAGS,
+	PRICING_QUARANTINE_THRESHOLD,
+	PRICING_SOURCES_DISAGREE,
+} from "./manifest-merge.js";
+export {
+	type AcceptHeldPriceResult,
+	acceptHeldPrice,
+	CATALOG_ONLY_FILE,
+	exportRegistryManifest,
+	REGISTRY_MANIFEST_PATH,
+} from "./manifest-store.js";
+export {
+	ANOMALY_FILE,
+	appendAnomalies,
+	detectPricingAnomalies,
+	type PricingAnomaly,
+	unloggedAnomalies,
+} from "./pricing-anomalies.js";
+export {
+	applyCuratedPricing,
+	credentialStamp,
+	fallbackRegistryCredential,
+	getRegistryCredentialResolver,
+	loadRegistryFromCache,
+	resolveProviderCredential,
+	saveRegistryToCache,
+} from "./registry-cache.js";
+
 const DEFAULT_TIMEOUT_MS = 10_000;
-const CACHE_KEY_PREFIX = "provider_";
 
 /**
- * Canonical, third-party consumable registry manifest path.
- * I keep it outside the TTL cache directory so tools like jq, duckdb, or
- * language SDKs can read a single stable file without worrying about
- * cache envelopes or internal layout changes.
+ * Run provider discovery, enrichment, caching, manifest merge, and delta emission.
  */
-export const REGISTRY_MANIFEST_PATH = join(homedir(), ".kosha", "registry.json");
+function resetAllCatalogCaches(includeLocal = true): void {
+	// Defensive try/catch: vitest partial vi.mock proxies throw on unmocked property access.
+	const call = (fn: () => void) => {
+		try {
+			fn();
+		} catch {
+			// unmocked export in test harness
+		}
+	};
+	call(() => modelsDevCatalog.resetModelsDevCatalogCache?.());
+	call(() => litellmCatalog.resetLiteLLMCatalogCache?.());
+	call(() => directPricing.resetDirectPricingCache?.());
+	if (includeLocal) {
+		call(() => snapshotCatalog.resetSnapshotCatalogCache?.());
+		call(() => resetLocalCatalogCache());
+	}
+}
 
-/** Providers known only from the public catalog, beside the registry. */
-export const CATALOG_ONLY_FILE = "catalog-only.json";
+function selectCatalog(state: RegistryState): void {
+	const key = catalogCacheKey("registry");
+	if (state.loadedCatalogKey !== undefined && state.loadedCatalogKey !== key) {
+		// Scoped loads only replace the queried providers. A different file
+		// must not inherit the rest of the previous catalog's routes.
+		state.providerMap.clear();
+		state.credentialStamps.clear();
+		state.index = null;
+		state.lastSnapshotCache = null;
+		state.lastDiscoveryErrors = [];
+		state.discoveredAt = 0;
+	}
+	state.loadedCatalogKey = key;
+}
 
-/**
- * Run provider discovery, enrichment, caching, and delta emission.
- */
 export async function registryDiscover(
 	state: RegistryState,
 	dependencies: DiscoveryDependencies,
 	options?: DiscoveryOptions,
 ): Promise<ProviderInfo[]> {
 	const beforeSnapshot = dependencies.snapshotForDelta();
+	selectCatalog(state);
 	const providers = options?.providers?.map((providerId) => normalizeProviderId(providerId) ?? providerId);
 	const force = options?.force ?? false;
 
-	if (!force) {
+	if (force) {
+		resetAllCatalogCaches(true);
+	} else {
 		const loaded = await dependencies.loadFromCache(providers);
 		if (loaded) {
-			// Attribute pricing provenance on cache rehydration so entries
-			// persisted before pricingSource existed still get a trustworthy
-			// tag. No enrichment ran here, so every priced model is treated
-			// as discovery-origin.
 			attributePricingSources(state, capturePricedModelKeys(state));
+			sanitizeRegistryPricing(state);
+			const manifest = await readPreviousManifest(resolveManifestPath(state));
+			if (manifest && applyManifestHolds(state, manifest)) state.lastSnapshotCache = null;
 			dependencies.recordDiscoveryMutation(beforeSnapshot);
-			// Only refresh the canonical manifest for full-registry cache hits.
-			// Scoped provider rehydration can carry cache-derived state that should
-			// not be published as a fresh top-level manifest snapshot.
-			if (!providers || providers.length === 0) {
-				// A cache hit makes no network calls, and that includes this file:
-				// it waits for the next real discovery.
-				await exportRegistryManifest(state, { catalogOnly: false });
-			}
 			return Array.from(state.providerMap.values());
 		}
 	}
 
 	const discoverers = await dependencies.loadDiscoverers(providers, options?.includeLocal);
 	const timeout = options?.timeout ?? DEFAULT_TIMEOUT_MS;
-	// Providers whose credentialed call failed but which were still listed from
-	// the public catalog: the error is reported, the provider is not dropped.
 	const degraded: DiscoveryError[] = [];
+	const sharedKeys: SharedKeyLedger = { accepted: new Set(), refused: new Map() };
 	const results = await Promise.allSettled(
-		discoverers.map((discoverer) => discoverProvider(state, dependencies, discoverer, timeout, degraded)),
+		discoverers.map((discoverer) => discoverProvider(state, dependencies, discoverer, timeout, degraded, sharedKeys)),
 	);
 
 	state.lastDiscoveryErrors = [...degraded];
@@ -107,57 +152,55 @@ export async function registryDiscover(
 			timestamp: Date.now(),
 		});
 	}
+	reportRefusedSharedKeys(state, sharedKeys);
 
-	// Snapshot which models the discoverers already priced, BEFORE the
-	// litellm enrichment pass runs. Pricing present here is attributed to
-	// the discoverer's own origin (provider-live API vs static seed);
-	// pricing that only appears after enrichment is attributed to litellm.
 	const preEnrichmentPriced = capturePricedModelKeys(state);
 
 	if (options?.enrichWithPricing ?? true) {
 		await dependencies.enrichModels();
 	}
 
-	// Apply promo overrides as a final pricing pass so deals always win
-	// regardless of discovery path (API, seed, or enrichment).
 	for (const [providerId, providerInfo] of state.providerMap) {
 		state.providerMap.set(providerId, {
 			...providerInfo,
-			models: applyPriceSchedules(applyPromoOverrides(providerInfo.models)),
+			models: applyCuratedPricing(providerInfo.models),
 		});
 	}
 
-	// Attribute pricing provenance at the enrich/merge boundary now that
-	// every pricing pass (API, seed, litellm enrichment, promo) has run.
 	attributePricingSources(state, preEnrichmentPriced);
-
 	dependencies.populateModelAliases();
 	state.discoveredAt = Date.now();
-	await dependencies.saveToCache();
+	await dependencies.saveToCache(providers);
+	state.lastSnapshotCache = null;
+	const merged = await exportRegistryManifest(state, { scopedProviders: providers });
+	if (merged && applyManifestHolds(state, merged)) {
+		// Write held prices back to the TTL cache so subsequent cache hits never resurrect suspect rates.
+		await dependencies.saveToCache(providers);
+		state.lastSnapshotCache = null;
+	}
+	// Emit delta AFTER quarantine holds apply so watchers and deltaHistory
+	// never receive unheld suspect prices.
 	dependencies.recordDiscoveryMutation(beforeSnapshot);
-	// Write the consumer-facing manifest last, after recordDiscoveryMutation
-	// has advanced the cursor — that way the snapshot's cursor reflects the
-	// post-discovery revision instead of a stale pre-mutation value.
-	await exportRegistryManifest(state);
 	return Array.from(state.providerMap.values());
 }
 
 /**
  * Force a fresh discovery pass for one provider or the full registry.
+ * Resets in-process catalog singletons so long-running processes always fetch
+ * the latest upstream pricing while keeping on-disk stale cache intact as a
+ * fallback if a live provider call fails.
  */
 export async function registryRefresh(
-	state: RegistryState,
+	_state: RegistryState,
 	discover: (options?: DiscoveryOptions) => Promise<ProviderInfo[]>,
 	providerId?: string,
 ): Promise<void> {
+	resetAllCatalogCaches(true);
 	if (providerId) {
 		const normalizedProviderId = normalizeProviderId(providerId) ?? providerId;
-		await state.cache.invalidate(catalogCacheKey(`${CACHE_KEY_PREFIX}${normalizedProviderId}`));
 		await discover({ providers: [normalizedProviderId], force: true });
 		return;
 	}
-
-	await state.cache.clear();
 	await discover({ force: true });
 }
 
@@ -189,6 +232,12 @@ export async function loadRegistryDiscoverers(
 			discoverers = discoverers.filter(
 				(discoverer) => getProviderConfig(state.config, discoverer.providerId)?.enabled !== false,
 			);
+			for (const discoverer of discoverers) {
+				const customBaseUrl = getProviderConfig(state.config, discoverer.providerId)?.baseUrl;
+				if (customBaseUrl && isAllowedCustomBaseUrl(customBaseUrl, isLocalProvider(discoverer.providerId))) {
+					(discoverer as { baseUrl: string }).baseUrl = stripTrailingSlashes(customBaseUrl);
+				}
+			}
 		}
 
 		return discoverers;
@@ -197,64 +246,52 @@ export async function loadRegistryDiscoverers(
 	}
 }
 
-/**
- * Dynamically load the credential resolver when available.
- */
-export async function getRegistryCredentialResolver(): Promise<{
-	resolve: (providerId: string, explicitKey?: string) => Promise<CredentialResult>;
-} | null> {
-	try {
-		const { CredentialResolver } = await import("./credentials/index.js");
-		return new CredentialResolver();
-	} catch {
-		return null;
-	}
+function stripTrailingSlashes(value: string): string {
+	let end = value.length;
+	while (end > 0 && value.charCodeAt(end - 1) === 47) end--;
+	return end === value.length ? value : value.slice(0, end);
 }
 
-/**
- * Resolve a credential from config or environment without the credential module.
- */
-export function fallbackRegistryCredential(providerId: string, explicitKey?: string): CredentialResult {
-	const normalizedProviderId = normalizeProviderId(providerId) ?? providerId;
-	if (explicitKey) {
-		return { apiKey: explicitKey, source: "config" };
+function isAllowedCustomBaseUrl(rawUrl: string, allowInsecureLocal: boolean): boolean {
+	try {
+		const parsed = new URL(rawUrl);
+		if (parsed.protocol === "https:") return true;
+		if (parsed.protocol !== "http:") return false;
+		if (allowInsecureLocal) return true;
+		const host = parsed.hostname.toLowerCase();
+		return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+	} catch {
+		return false;
 	}
-
-	if (normalizedProviderId === "vercel") {
-		const apiKey = process.env.AI_GATEWAY_API_KEY;
-		if (apiKey) return { apiKey, source: "env" };
-		const oidcToken = process.env.VERCEL_OIDC_TOKEN;
-		if (oidcToken) return { accessToken: oidcToken, source: "env" };
-	}
-
-	const envVar = getProviderDescriptor(normalizedProviderId)?.primaryCredentialEnvVar;
-	const value = envVar ? process.env[envVar] : undefined;
-	return value ? { apiKey: value, source: "env" } : { source: "none" };
 }
 
 /**
  * Enrich the in-memory model set with pricing metadata when available.
  */
-export async function enrichRegistryModels(state: RegistryState): Promise<void> {
+export async function enrichRegistryModels(
+	state: RegistryState,
+	options?: { refreshExisting?: boolean },
+): Promise<void> {
 	try {
-		// LiteLLM is a community catalog, so it enriches only in `community`
-		// mode; `pinned` and `local` fill the same gaps from kosha's catalog.
 		const catalog = await loadActiveCatalog();
-		const { CatalogEnricher, LiteLLMEnricher } = await import("./enrichment/index.js");
-		const enricher: Enricher = catalog ? new CatalogEnricher(catalog) : new LiteLLMEnricher();
+		const { CatalogEnricher, DirectProviderPricingEnricher, LiteLLMEnricher } = await import("./enrichment/index.js");
+		const enricher = catalog ? new CatalogEnricher(catalog) : new LiteLLMEnricher();
+		const directEnricher = new DirectProviderPricingEnricher();
 
 		for (const [providerId, providerInfo] of state.providerMap) {
 			try {
-				const enriched = await enricher.enrich(providerInfo.models);
+				const withDirect = await directEnricher.enrich(providerInfo.models);
+				const enriched = await enricher.enrich(withDirect, options);
 				state.providerMap.set(providerId, { ...providerInfo, models: enriched });
 			} catch {
-				// I keep enrichment failures non-fatal so base discovery remains useful.
+				// Non-fatal so base discovery remains useful.
 			}
 		}
 	} catch {
-		// I silently skip enrichment when the optional module is not present.
+		// Silently skip enrichment when optional module is absent.
 	}
 }
+
 /**
  * Enrichment-only result for the `kosha enrich` CLI command.
  */
@@ -269,40 +306,39 @@ export interface EnrichOnlyResult {
 
 /**
  * Load cached provider data, re-run LiteLLM enrichment, and persist results.
- *
- * This is the lightweight alternative to full re-discovery — no provider API
- * calls, just a fetch from the litellm community catalogue. Returns `null`
- * when no cached data is available.
  */
 export async function registryEnrichOnly(state: RegistryState): Promise<EnrichOnlyResult | null> {
+	selectCatalog(state);
 	const allEntry = await state.cache.get<ProviderInfo[]>(catalogCacheKey("providers_all"));
 	if (!allEntry) return null;
 
-	// Accept stale cache too — enrichment-only shouldn't fail just because
-	// the TTL expired. The user explicitly asked for enrichment, not discovery.
+	resetAllCatalogCaches(false);
 	for (const provider of allEntry.data) {
 		state.providerMap.set(provider.id, provider);
 	}
 	state.discoveredAt = allEntry.timestamp;
+	const stamps = await state.cache.get<Record<string, string>>(catalogCacheKey("credential_stamps"));
+	for (const [id, stamp] of Object.entries(stamps?.data ?? {})) state.credentialStamps.set(id, stamp);
 
-	// Snapshot pricing before enrichment to count how many models get updates.
 	const before = countPricingFields(state);
-	// Snapshot which models were already priced before this enrichment-only
-	// pass, so provenance attribution can tell litellm-filled rates apart
-	// from rates the cache already carried.
 	const preEnrichmentPriced = capturePricedModelKeys(state);
 
-	await enrichRegistryModels(state);
+	await enrichRegistryModels(state, { refreshExisting: true });
 	for (const [providerId, providerInfo] of state.providerMap) {
 		state.providerMap.set(providerId, {
 			...providerInfo,
-			models: applyPriceSchedules(applyPromoOverrides(providerInfo.models)),
+			models: applyCuratedPricing(providerInfo.models),
 		});
 	}
 	attributePricingSources(state, preEnrichmentPriced);
 	populateRegistryModelAliases(state);
 	await saveRegistryToCache(state);
-	await exportRegistryManifest(state);
+	state.lastSnapshotCache = null;
+	const merged = await exportRegistryManifest(state);
+	if (merged && applyManifestHolds(state, merged)) {
+		await saveRegistryToCache(state);
+		state.lastSnapshotCache = null;
+	}
 
 	const after = countPricingFields(state);
 	return {
@@ -326,27 +362,23 @@ function countPricingFields(state: RegistryState): { cachePricing: number; batch
 	return { cachePricing, batchPricing };
 }
 
-/**
- * True when a model carries defined input AND output rates. Zero counts as
- * defined (free-tier); `undefined` does not. Matches the predicate the
- * cheapest-model query treats as "usable pricing" so attribution and routing
- * agree on what "priced" means.
- */
-function modelHasUsablePricing(model: ModelCard): boolean {
+function sanitizeRegistryPricing(state: RegistryState): void {
+	for (const [providerId, providerInfo] of state.providerMap) {
+		const models = providerInfo.models.map(sanitizeModelPricing);
+		if (models.some((m, i) => m !== providerInfo.models[i]))
+			state.providerMap.set(providerId, { ...providerInfo, models });
+	}
+}
+
+function modelHasUsablePricing(model: { pricing?: { inputPerMillion?: number; outputPerMillion?: number } }): boolean {
 	const pricing = model.pricing;
 	return !!pricing && pricing.inputPerMillion !== undefined && pricing.outputPerMillion !== undefined;
 }
 
-/** Stable key for a (provider, model) pair used by provenance snapshots. */
-function modelPricingKey(providerId: string, model: ModelCard): string {
+function modelPricingKey(providerId: string, model: { id: string }): string {
 	return `${providerId}:${model.id}`;
 }
 
-/**
- * Snapshot the set of (provider, model) keys that already carry usable
- * pricing, captured before the litellm enrichment pass so the attribution
- * step can distinguish discovery-origin rates from enrichment-filled ones.
- */
 function capturePricedModelKeys(state: RegistryState): Set<string> {
 	const keys = new Set<string>();
 	for (const [providerId, providerInfo] of state.providerMap) {
@@ -359,30 +391,16 @@ function capturePricedModelKeys(state: RegistryState): Set<string> {
 	return keys;
 }
 
-/**
- * Attribute `pricingSource` provenance at the enrich/merge boundary.
- *
- * `preEnrichmentPriced` is the snapshot of models that were already priced
- * before the litellm enrichment pass ran. The rules are conservative:
- *
- *  - Already priced before enrichment → discovery origin, split by the
- *    model's `source` field: `"api"` means the serving API returned live
- *    rates (`provider-live`); `"litellm"` / `"manual"` / `"local"` mean a
- *    keyless seed or hand-curated entry supplied the rates (`static-seed`).
- *  - Priced only after enrichment → `litellm`.
- *  - Still unpriced after every pass → `missing`.
- *
- * Idempotent: a model that already carries a `pricingSource` (e.g. carried
- * in from a cache written by a newer build, or re-attributed on a second
- * pass) is left untouched.
- */
 function attributePricingSources(state: RegistryState, preEnrichmentPriced: Set<string>): void {
 	for (const [providerId, providerInfo] of state.providerMap) {
 		for (const model of providerInfo.models) {
 			if (model.pricingSource) continue;
 			if (modelHasUsablePricing(model)) {
 				const fromDiscovery = preEnrichmentPriced.has(modelPricingKey(providerId, model));
-				model.pricingSource = fromDiscovery ? (model.source === "api" ? "provider-live" : "static-seed") : "litellm";
+				const isLiveApi =
+					model.priceEvidence?.some((entry) => entry.source === "provider-api") === true ||
+					(fromDiscovery && model.source === "api");
+				model.pricingSource = isLiveApi ? "provider-live" : fromDiscovery ? "static-seed" : "litellm";
 			} else {
 				model.pricingSource = "missing";
 			}
@@ -404,803 +422,15 @@ export function populateRegistryModelAliases(state: RegistryState): void {
 	}
 }
 
-/**
- * Load provider data from disk cache when it is still fresh.
- */
-export async function loadRegistryFromCache(state: RegistryState, providerIds?: string[]): Promise<boolean> {
-	const ttl = state.config.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
-
-	if (!providerIds || providerIds.length === 0) {
-		const allEntry = await state.cache.get<ProviderInfo[]>(catalogCacheKey("providers_all"));
-		if (!allEntry || state.cache.isExpired(allEntry.timestamp, ttl)) {
-			return false;
-		}
-
-		for (const provider of allEntry.data) {
-			state.providerMap.set(provider.id, provider);
-		}
-		state.discoveredAt = allEntry.timestamp;
-		return true;
-	}
-
-	for (const providerId of providerIds) {
-		const entry = await state.cache.get<ProviderInfo>(catalogCacheKey(`${CACHE_KEY_PREFIX}${providerId}`));
-		if (!entry || state.cache.isExpired(entry.timestamp, ttl)) {
-			return false;
-		}
-		state.providerMap.set(providerId, entry.data);
-	}
-
-	state.discoveredAt = Date.now();
-	return true;
-}
-
-/**
- * Persist the current provider map to the shared file cache.
- */
-export async function saveRegistryToCache(state: RegistryState): Promise<void> {
-	try {
-		const providers = Array.from(state.providerMap.values());
-		const saves = providers.map((provider) =>
-			state.cache.set(catalogCacheKey(`${CACHE_KEY_PREFIX}${provider.id}`), provider),
-		);
-		saves.push(state.cache.set(catalogCacheKey("providers_all"), providers));
-		await Promise.all(saves);
-	} catch {
-		// I intentionally ignore cache write failures so discovery still succeeds.
-	}
-}
-
-/**
- * Export a stable, human-and-machine-readable manifest of the current
- * registry state to `~/.kosha/registry.json`. Third-party consumers
- * (CLIs in other languages, jq pipelines, CI jobs, dashboards) can read
- * this file directly — it holds the stable v1 discovery snapshot schema,
- * not the internal cache envelope.
- *
- * I make this a best-effort write: if the filesystem refuses, discovery
- * still completed successfully, so I swallow errors rather than failing
- * the whole command.
- */
-export async function exportRegistryManifest(state: RegistryState, options?: { catalogOnly?: boolean }): Promise<void> {
-	let manifestPath: string | null = null;
-	let lockReleased = true;
-	let lockPath: string | null = null;
-	try {
-		const fresh = state.lastSnapshotCache ?? registryDiscoverySnapshot(state);
-		state.lastSnapshotCache = fresh;
-		// Honour state.config.cacheDir so isolated tests (and any other caller
-		// that pins a custom cache root) don't clobber the user's real
-		// ~/.kosha/registry.json. Without this, running the kosha test suite
-		// silently overwrote the user's manifest with an empty one because
-		// every test instance triggered an export against the hardcoded path.
-		manifestPath = resolveManifestPath(state);
-		await mkdir(dirname(manifestPath), { recursive: true, mode: 0o700 });
-
-		// Sweep stale tmp files left over from prior runs that were SIGKILLed
-		// mid-write. Each crashed run leaks a `<manifest>.<rand>.tmp` file;
-		// without this sweep they accumulate forever (~1.6 MB each).
-		await sweepStaleTmpFiles(manifestPath);
-
-		// Cross-process mutex around the read-merge-write critical section.
-		// Without this, two concurrent `kosha update` runs both read the same
-		// previous manifest, both compute their own merge, and both rename to
-		// the final path — last write wins, but the loser's distinct merged
-		// additions vanish (lost update).
-		lockPath = `${manifestPath}.lock`;
-		// Mark `lockReleased = false` ONLY after acquireExportLock returns
-		// successfully. If acquire throws (contention timeout, EACCES, …),
-		// the finally block must NOT unlink lockPath — that file belongs to
-		// the process that's currently holding the lock. Yanking it would
-		// let a third caller O_EXCL-acquire while the holder is mid-write,
-		// reintroducing the lost-update bug this lock was added to prevent.
-		await acquireExportLock(lockPath);
-		lockReleased = false;
-
-		// VDOM-style merge: if a previous manifest exists, preserve old
-		// providers/models that the fresh fetch dropped. A provider returning
-		// 0 models (auth error, rate limit, transient outage) must NOT wipe
-		// the user's pricing for those models — they retain their last-known
-		// values until a successful fetch supersedes them.
-		const previousManifest = await readPreviousManifest(manifestPath);
-		const merged = mergeManifests(previousManifest, fresh);
-
-		// Pricing-diff alerts. The most dangerous failure mode isn't "kosha
-		// returned null" (we already detect that). It's "kosha returned a
-		// wrong number" — silent over- or undercharging. We compare prev vs
-		// fresh rates per model and append anomalies (>25% delta) to a
-		// rolling 30-day log. Best-effort — never fails the export.
-		try {
-			const anomalies = detectPricingAnomalies(previousManifest, fresh);
-			if (anomalies.length > 0) {
-				const logged = await appendAnomalies(dirname(manifestPath), anomalies);
-				if (logged > 0) {
-					const path = join(dirname(manifestPath), ANOMALY_FILE);
-					console.warn(`[kosha] ${logged} pricing change(s) logged to ${path}`);
-				}
-			}
-		} catch {
-			// Anomaly logging is observability only; never block manifest export.
-		}
-
-		// Atomic write: temp file in the same directory, then rename(2).
-		// `rename` within a single filesystem is atomic on POSIX and
-		// preserves any concurrent reader's existing fd. Without this, a
-		// reader (e.g. tokmeter's pricing manifest fallback) can land mid
-		// `JSON.stringify` write and parse a truncated file. The tmp suffix
-		// uses 8 random hex chars so two concurrent kosha updates don't
-		// collide on the staging name.
-		const tmpPath = `${manifestPath}.${randomBytes(4).toString("hex")}.tmp`;
-		try {
-			await writeFile(tmpPath, JSON.stringify(merged, null, 2), { encoding: "utf-8", mode: 0o600 });
-			// Snapshot rollback ring: rotate the existing manifest into a
-			// dated `.bak` slot before the rename overwrites it. Keeps the
-			// last 7 snapshots so a bad publish (provider returns garbage,
-			// kosha's own bug, hand-edit) has an undo path. Sweeping
-			// happens after rename so we never lose the manifest mid-rotate.
-			await rotateBackup(manifestPath);
-			await rename(tmpPath, manifestPath);
-		} catch (err) {
-			// Best-effort cleanup of the temp file if rename failed.
-			await unlink(tmpPath).catch(() => {});
-			throw err;
-		}
-		warnOnNewlyDisputedPrices(previousManifest, merged);
-		if (options?.catalogOnly !== false) await exportCatalogOnlyManifest(manifestPath);
-	} catch (err) {
-		// Manifest export is best-effort — the cache still works either way.
-		// But silent failure was making permission/disk-full bugs invisible
-		// for days. Surface the reason once via stderr; nothing else is
-		// gated on a successful export.
-		const reason = err instanceof Error ? err.message : String(err);
-		console.warn(`[kosha] manifest export failed (${manifestPath ?? "unknown path"}): ${reason}`);
-	} finally {
-		if (!lockReleased && lockPath) {
-			await unlink(lockPath).catch(() => {});
-		}
-	}
-}
-
-/**
- * O_EXCL-based file lock. Tries to create the lock file with `wx` flag —
- * fails if it already exists. Retries with bounded backoff (max ~3s).
- * Stale locks (>30s old) are reclaimed: a kosha process that crashed mid-
- * critical-section won't deadlock future runs.
- */
-async function acquireExportLock(lockPath: string): Promise<void> {
-	const STALE_AFTER_MS = 30_000;
-	const MAX_WAIT_MS = 3_000;
-	const startedAt = Date.now();
-	for (let attempt = 0; ; attempt++) {
-		try {
-			const fd = await open(lockPath, "wx");
-			await fd.write(`${process.pid}\n`);
-			await fd.close();
-			return;
-		} catch (err) {
-			const code = (err as NodeJS.ErrnoException).code;
-			if (code !== "EEXIST") throw err;
-			// Lock exists — check if it's stale.
-			try {
-				const s = await stat(lockPath);
-				if (Date.now() - s.mtimeMs > STALE_AFTER_MS) {
-					await unlink(lockPath).catch(() => {});
-					continue;
-				}
-			} catch {
-				continue; // raced with the holder unlinking
-			}
-			if (Date.now() - startedAt > MAX_WAIT_MS) {
-				throw new Error(`kosha manifest export: lock contention (${lockPath})`);
-			}
-			// Backoff with jitter: 50, 100, 200, 400, capped at 800ms
-			const delay = Math.min(800, 50 * 2 ** attempt) + Math.floor(Math.random() * 50);
-			await new Promise((r) => setTimeout(r, delay));
-		}
-	}
-}
-
-const MAX_BACKUPS = 7;
-
-/**
- * Rotate the current manifest into a `.bak.<YYYY-MM-DD>` slot before it
- * gets overwritten. Keeps the last MAX_BACKUPS snapshots; older ones get
- * unlinked. If today's slot already exists (multiple updates same day),
- * it's preserved — first write of the day wins, since the goal is "what
- * did the manifest look like at the start of each day?"
- *
- * Best-effort: rotation failures don't abort the export. The current
- * manifest is intact regardless.
- */
-async function rotateBackup(manifestPath: string): Promise<void> {
-	try {
-		const dir = dirname(manifestPath);
-		const base = manifestPath.slice(dir.length + 1);
-		const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-		const todayBak = join(dir, `${base}.bak.${today}`);
-
-		// Only rotate if today's bak slot is empty and the manifest exists.
-		// Checked in this order — cheap slot check before the read — so a
-		// taken slot short-circuits without touching the manifest at all.
-		try {
-			await stat(todayBak);
-			return; // today's slot already taken — first writer of the day wins
-		} catch {
-			// fall through — slot is free
-		}
-
-		// Copy the current manifest to today's bak slot. We copy rather than
-		// rename so the live manifest stays in place during the gap between
-		// rotation and the new rename(2) below.
-		//
-		// Read directly instead of stat()-then-readFile() on the path: a
-		// stat() that only confirms existence adds a check-then-use gap
-		// (CodeQL js/file-system-race) for no benefit, since the read below
-		// has to handle a missing/racing file anyway. Attempting the read and
-		// treating ENOENT as "nothing to back up" removes the gap outright.
-		const { readFile } = await import("fs/promises");
-		let data: Buffer;
-		try {
-			data = await readFile(manifestPath);
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return; // no current manifest, nothing to back up
-			throw err;
-		}
-		const tmp = `${todayBak}.${randomBytes(4).toString("hex")}.tmp`;
-		try {
-			await writeFile(tmp, data, { mode: 0o600 });
-			await rename(tmp, todayBak);
-		} catch (err) {
-			await unlink(tmp).catch(() => {});
-			throw err;
-		}
-
-		// Sweep older backups down to MAX_BACKUPS.
-		const bakRe = new RegExp(`^${escapeRegExp(base)}\\.bak\\.(\\d{4}-\\d{2}-\\d{2})$`);
-		const entries = await readdir(dir);
-		const bakDates = entries
-			.map((name) => {
-				const m = bakRe.exec(name);
-				return m ? { name, date: m[1] } : null;
-			})
-			.filter((x): x is { name: string; date: string } => x !== null)
-			.sort((a, b) => a.date.localeCompare(b.date));
-		const expired = bakDates.slice(0, Math.max(0, bakDates.length - MAX_BACKUPS));
-		await Promise.all(expired.map((b) => unlink(join(dir, b.name)).catch(() => {})));
-	} catch {
-		// Rotation is observability/recovery only — don't gate the export.
-	}
-}
-
-/** Remove any `<manifest>.<...>.tmp` siblings older than 5 minutes. They are
- *  orphans from prior runs that crashed between writeFile and rename. */
-async function sweepStaleTmpFiles(manifestPath: string): Promise<void> {
-	try {
-		const dir = dirname(manifestPath);
-		const base = manifestPath.slice(dir.length + 1);
-		const tmpRe = new RegExp(`^${escapeRegExp(base)}\\.[0-9a-f]+\\.tmp$`);
-		const fiveMinAgo = Date.now() - 5 * 60_000;
-		const entries = await readdir(dir);
-		await Promise.all(
-			entries
-				.filter((name) => tmpRe.test(name))
-				.map(async (name) => {
-					const p = join(dir, name);
-					try {
-						const s = await stat(p);
-						if (s.mtimeMs < fiveMinAgo) await unlink(p);
-					} catch {
-						// raced with another sweeper or unlinked already — fine
-					}
-				}),
-		);
-	} catch {
-		// Sweep is best-effort; do not block export on a directory listing failure.
-	}
-}
-
-function escapeRegExp(s: string): string {
-	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/** A price held or changed while its sources disagree is only worth anything if
- *  someone hears about it, so say so once, when a model first enters that state. */
-function warnOnNewlyDisputedPrices(previous: DiscoverySnapshotV1 | null, merged: DiscoverySnapshotV1): void {
-	const disputed = (snapshot: DiscoverySnapshotV1 | null) =>
-		(snapshot?.models ?? []).filter((m) => m.rawCapabilities?.includes(PRICING_SOURCES_DISAGREE)).map((m) => m.key);
-	const known = new Set(disputed(previous));
-	const fresh = disputed(merged).filter((key) => !known.has(key));
-	if (fresh.length > 0) {
-		console.warn(`[kosha] ${fresh.length} price(s) where sources disagree, e.g. ${fresh[0]}`);
-	}
-}
-
-/** Refuse to write more than this: the catalog itself caps providers and models,
- *  so a file this large means something upstream went wrong. */
-const MAX_CATALOG_ONLY_BYTES = 32 * 1024 * 1024;
-
-/**
- * Save providers known only from the public catalog to their own file beside
- * the registry. They stay out of `registry.json` and the provider cache so no
- * reader, however old, can route to one or match a model name against one.
- * Readers ask this file for one named provider. Goes through the same merge,
- * so a bad publish is held here as it is anywhere else.
- *
- * Failing leaves the previous file in place: the registry above is already saved.
- */
-async function exportCatalogOnlyManifest(manifestPath: string): Promise<void> {
-	if (resolveCatalogSource().mode !== "community") return;
-	const path = join(dirname(manifestPath), CATALOG_ONLY_FILE);
-	let tmpPath: string | null = null;
-	try {
-		const { getAllDiscoverers } = await import("./discovery/index.js");
-		const models = await buildCatalogOnlyRows(getAllDiscoverers().map((discoverer) => discoverer.providerId));
-		if (models.length === 0) return;
-		const fresh = {
-			schemaVersion: DISCOVERY_SCHEMA_VERSION,
-			discoveredAt: Date.now(),
-			cursor: "",
-			providers: [],
-			models,
-			roles: [],
-			health: [],
-			credentialPrompts: [],
-		} as unknown as DiscoverySnapshotV1;
-		const merged = mergeManifests(await readPreviousManifest(path), fresh);
-		const body = JSON.stringify(merged);
-		if (Buffer.byteLength(body) > MAX_CATALOG_ONLY_BYTES) {
-			throw new Error(`${CATALOG_ONLY_FILE} would exceed ${MAX_CATALOG_ONLY_BYTES} bytes`);
-		}
-		assertCleanPayload(merged, CATALOG_ONLY_FILE);
-		tmpPath = `${path}.${randomBytes(4).toString("hex")}.tmp`;
-		await writeFile(tmpPath, body, { encoding: "utf-8", mode: 0o600 });
-		await rename(tmpPath, path);
-	} catch (err) {
-		if (tmpPath) await unlink(tmpPath).catch(() => {});
-		console.warn(`[kosha] ${CATALOG_ONLY_FILE} not updated: ${err instanceof Error ? err.message : String(err)}`);
-	}
-}
-
-/** Resolve the on-disk path for the registry manifest. Tests + custom callers
- *  pin via `state.config.cacheDir`; production falls back to ~/.kosha. */
-function resolveManifestPath(state: RegistryState): string {
-	const cacheDir = state.config.cacheDir;
-	if (cacheDir) return join(dirname(cacheDir), "registry.json");
-	return REGISTRY_MANIFEST_PATH;
-}
-
-/**
- * Merge a fresh discovery snapshot with the previous manifest on disk.
- *
- * Per-model rule: keep the latest pricing data we've ever seen, keyed by
- * `key` (e.g. `anthropic:claude-opus-4-7`). Fresh entries win when present,
- * but old entries survive if the fresh fetch dropped them (provider 503,
- * no credentials, rate limit, etc.).
- *
- * Per-provider rule: a provider that exists in the old manifest but is
- * absent from the fresh fetch keeps its full entry — same logic, applied
- * to the provider list.
- *
- * If the previous manifest is missing or unreadable we just write the
- * fresh snapshot as-is (first run / corrupted file).
- */
-async function readPreviousManifest(manifestPath: string): Promise<DiscoverySnapshotV1 | null> {
-	try {
-		const { readFile } = await import("fs/promises");
-		const raw = await readFile(manifestPath, "utf-8");
-		const parsed = JSON.parse(raw) as DiscoverySnapshotV1;
-		if (!parsed?.models) return null;
-		// Schema-version guard. A different version on disk means we can't
-		// trust the field shapes — caller falls through to fresh-only.
-		if (parsed.schemaVersion !== DISCOVERY_SCHEMA_VERSION) return null;
-		assertCleanPayload(parsed, "registry manifest");
-		return parsed;
-	} catch {
-		return null; // missing or unreadable
-	}
-}
-
-/** Beyond this fractional rate change in either direction, we treat a fresh
- *  price as suspect and keep the previous value (quarantine). The 25% delta
- *  used by anomaly logging is a UI-alert threshold; quarantine fires only on
- *  a much larger swing so legitimate price updates aren't blocked. */
-const PRICING_QUARANTINE_THRESHOLD = 0.75;
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-/** Quarantine guards against a bad publish, but a real move must not stay refused
- *  forever. Two independent sources agreeing is strong evidence, so that's a day. */
-const PRICING_AGREED_HOLD_MS = DAY_MS;
-
-/** One source can't vouch for itself, and a compromised one can simply wait out
- *  the hold. So it waits longer, and the row stays flagged once it's accepted. */
-const PRICING_SINGLE_SOURCE_HOLD_MS = 3 * DAY_MS;
-
-/** Sources can stay apart for good: one going stale after a real move would
- *  otherwise pin the old price forever. So a dispute waits longest, and the row
- *  stays flagged once it's accepted. */
-const PRICING_DISPUTED_HOLD_MS = 7 * DAY_MS;
-
-/** The accepted price rests on one source's word. */
-const PRICING_SINGLE_SOURCE = "pricing_single_source";
-
-/** Sources list different prices for this model. */
-const PRICING_SOURCES_DISAGREE = "pricing_sources_disagree";
-
-/** After this many consecutive discovery passes in which a previously-known
- *  model is missing from the fresh snapshot, the model is dropped from the
- *  merged manifest. Prevents the manifest from becoming a graveyard of
- *  deprecated SKUs while still riding through transient outages. */
-const MISSING_RUNS_TTL = 14;
-
-export function mergeManifests(previous: DiscoverySnapshotV1 | null, fresh: DiscoverySnapshotV1): DiscoverySnapshotV1 {
-	if (!previous) return fresh;
-
-	// Index previous entries by key so we can both detect collisions AND
-	// look back at the old data for pricing-degraded merge below.
-	const previousByKey = new Map<string, (typeof previous.models)[number]>();
-	for (const m of previous.models) {
-		if (m.key) previousByKey.set(m.key, m);
-	}
-
-	// Per-model merge with three rules:
-	//   (1) Old entries fresh dropped entirely → keep until missingRunCount
-	//       exceeds MISSING_RUNS_TTL (model lifecycle TTL).
-	//   (2) Fresh entries that came back with NO pricing while the old entry
-	//       HAD pricing → keep the old pricing block (degraded-fresh defence).
-	//   (3) Fresh entries whose rates moved beyond PRICING_QUARANTINE_THRESHOLD
-	//       → keep the previous pricing and tag the row pricing_quarantined,
-	//       so a one-shot bad publish (provider returns 0, garbage units, …)
-	//       can't silently overcharge or underprice downstream consumers.
-	//       The same rates are accepted after a day if two sources agree on them,
-	//       after three days if only one lists them, and not while sources disagree.
-	const freshModelKeys = new Set<string>();
-	const mergedModels: (typeof fresh.models)[number][] = [];
-	for (const f of fresh.models ?? []) {
-		if (f.key) freshModelKeys.add(f.key);
-		const old = f.key ? previousByKey.get(f.key) : undefined;
-
-		let kept = { ...f, missingRunCount: 0 } as (typeof fresh.models)[number] & { missingRunCount?: number };
-		if (old && !hasUsablePricing(f) && hasUsablePricing(old)) {
-			// Keep all of fresh's metadata but restore pricing from old.
-			kept = { ...kept, pricing: old.pricing, originPricing: old.originPricing };
-		} else if (old && !f.pricing?.schedule && quarantinePricingMove(old, f)) {
-			// A scheduled price is curated and cited, not a catalog's publish, so
-			// it skips quarantine. Otherwise the first move to it would be refused
-			// on every run.
-			//
-			const now = fresh.discoveredAt ?? Date.now();
-			const rates = pricingFingerprint(f);
-			const hold = (old as { pricingHold?: PricingHold }).pricingHold;
-			const since = hold?.rates === rates ? hold.since : now;
-			const agreement = priceAgreement((f as { priceEvidence?: PriceEvidence[] }).priceEvidence);
-			const window =
-				agreement === "agree"
-					? PRICING_AGREED_HOLD_MS
-					: agreement === "disagree"
-						? PRICING_DISPUTED_HOLD_MS
-						: PRICING_SINGLE_SOURCE_HOLD_MS;
-			// A billed rate of $0 is never accepted this way: it poisons cheapest
-			// routing however long it's published.
-			if (billedRateDroppedToZero(old, f) || now - since < window) {
-				// Quarantine the suspect rates: keep the old pricing block and
-				// tag the operational `rawCapabilities` array (the trusted
-				// `capabilities` taxonomy stays clean, since this isn't a routing
-				// signal — it's a "don't trust the freshly-published rate" flag).
-				let tags = tagCapability(kept.rawCapabilities, "pricing_quarantined");
-				if (agreement === "disagree") tags = tagCapability(tags, PRICING_SOURCES_DISAGREE);
-				kept = {
-					...kept,
-					pricing: old.pricing,
-					originPricing: old.originPricing,
-					rawCapabilities: tags,
-					pricingHold: { rates, since },
-				} as typeof kept;
-			} else if (agreement !== "agree") {
-				const flag = agreement === "single" ? PRICING_SINGLE_SOURCE : PRICING_SOURCES_DISAGREE;
-				kept = { ...kept, rawCapabilities: tagCapability(kept.rawCapabilities, flag) };
-			}
-		} else if (old && !f.pricing?.schedule) {
-			// Below the quarantine line a price still takes effect, but a move its
-			// sources dispute is the believable lie, so it carries a flag. Flags
-			// from an earlier move last until the rates change or the evidence does.
-			const agreement = priceAgreement((f as { priceEvidence?: PriceEvidence[] }).priceEvidence);
-			const moved = pricingFingerprint(old) !== pricingFingerprint(f);
-			const wasTagged = (tag: string) => !moved && (old.rawCapabilities ?? []).includes(tag);
-			let tags = kept.rawCapabilities;
-			if (agreement === "disagree" && (moved || wasTagged(PRICING_SOURCES_DISAGREE))) {
-				tags = tagCapability(tags, PRICING_SOURCES_DISAGREE);
-			}
-			if (agreement === "single" && wasTagged(PRICING_SINGLE_SOURCE)) {
-				tags = tagCapability(tags, PRICING_SINGLE_SOURCE);
-			}
-			if (tags !== kept.rawCapabilities) kept = { ...kept, rawCapabilities: tags };
-		}
-		mergedModels.push(kept);
-	}
-	for (const old of previous.models) {
-		if (!old.key || freshModelKeys.has(old.key)) continue;
-		const prevMissing = (old as { missingRunCount?: number }).missingRunCount ?? 0;
-		const nextMissing = prevMissing + 1;
-		if (nextMissing > MISSING_RUNS_TTL) continue; // drop after TTL
-		mergedModels.push({ ...old, missingRunCount: nextMissing } as typeof old);
-	}
-
-	const freshProviderIds = new Set((fresh.providers ?? []).map((p) => p.providerId));
-	const mergedProviders = [...(fresh.providers ?? [])];
-	for (const old of previous.providers ?? []) {
-		if (!freshProviderIds.has(old.providerId)) {
-			mergedProviders.push(old);
-		}
-	}
-
-	return {
-		...fresh,
-		models: mergedModels,
-		providers: mergedProviders,
-	};
-}
-
-/** The rates a quarantined row is waiting on, and when they were first seen. */
-interface PricingHold {
-	rates: string;
-	since: number;
-}
-
-type PricedSides = { pricing?: unknown; originPricing?: unknown };
-type BilledRates = { inputPerMillion?: number; outputPerMillion?: number } | null | undefined;
-
-function pricingFingerprint(model: PricedSides): string {
-	const fields = [
-		"inputPerMillion",
-		"outputPerMillion",
-		"cacheReadPerMillion",
-		"cacheWritePerMillion",
-		"cacheWrite1hPerMillion",
-	];
-	return JSON.stringify(
-		[model.pricing, model.originPricing].map((side) =>
-			fields.map((field) => (side as Record<string, unknown> | null | undefined)?.[field] ?? null),
-		),
-	);
-}
-
-/** True if a priced model's billed input or output rate fell to zero. */
-function billedRateDroppedToZero(previous: PricedSides, fresh: PricedSides): boolean {
-	const a = previous.pricing as BilledRates;
-	const b = fresh.pricing as BilledRates;
-	if (!a || !b) return false;
-	return (["inputPerMillion", "outputPerMillion"] as const).some((field) => (a[field] ?? 0) > 0 && b[field] === 0);
-}
-
-/** True if any defined per-million rate moved by more than the quarantine
- *  threshold (either direction), compared to the previous snapshot. */
-function quarantinePricingMove(
-	previous: { pricing?: unknown; originPricing?: unknown },
-	fresh: { pricing?: unknown; originPricing?: unknown },
-): boolean {
-	type Rates =
-		| {
-				inputPerMillion?: number;
-				outputPerMillion?: number;
-				cacheReadPerMillion?: number;
-				cacheWritePerMillion?: number;
-				cacheWrite1hPerMillion?: number;
-		  }
-		| null
-		| undefined;
-	const fields: Array<keyof NonNullable<Rates>> = [
-		"inputPerMillion",
-		"outputPerMillion",
-		"cacheReadPerMillion",
-		"cacheWritePerMillion",
-		"cacheWrite1hPerMillion",
-	];
-	for (const side of ["pricing", "originPricing"] as const) {
-		const a = (previous[side] as Rates) ?? null;
-		const b = (fresh[side] as Rates) ?? null;
-		if (!a || !b) continue;
-		for (const field of fields) {
-			const prev = a[field];
-			const next = b[field];
-			if (typeof prev !== "number" || typeof next !== "number") continue;
-			// A priced model whose billed input or output rate drops to zero is
-			// the cheapest-routing poison case, not a placeholder. originPricing
-			// zeros stay placeholders ("no direct price known").
-			if (side === "pricing" && prev > 0 && next === 0 && (field === "inputPerMillion" || field === "outputPerMillion"))
-				return true;
-			if (prev === 0 || next === 0) continue; // zero on either side is a "not reported" placeholder, not a price move
-			if (prev === next) continue;
-			if (Math.abs((next - prev) / prev) >= PRICING_QUARANTINE_THRESHOLD) return true;
-		}
-	}
-	return false;
-}
-
-/** Add a capability tag exactly once, preserving order. */
-function tagCapability(existing: string[] | undefined, tag: string): string[] {
-	if (!existing) return [tag];
-	return existing.includes(tag) ? existing : [...existing, tag];
-}
-
-/** True if the entry carries defined input + output rates on EITHER the
- *  origin (direct provider) side OR the proxy (`pricing`) side — even zero
- *  (free-tier). Anything else is "pricing-degraded" for our purposes.
- *
- *  Both sides are checked independently. The earlier `originPricing ?? pricing`
- *  short-circuited on `originPricing` being defined, so a row with
- *  `originPricing = {input:0, output:0}` and `pricing = {input:5, output:15}`
- *  would falsely report degraded — and the caller would then overwrite the
- *  fresh proxy rate with old data. */
-function hasUsablePricing(entry: { pricing?: unknown; originPricing?: unknown } | undefined): boolean {
-	if (!entry) return false;
-	type Rates = { inputPerMillion?: number; outputPerMillion?: number };
-	const sideHasPricing = (side: unknown): boolean => {
-		const r = side as Rates | null | undefined;
-		if (!r) return false;
-		return r.inputPerMillion !== undefined && r.outputPerMillion !== undefined;
-	};
-	return sideHasPricing(entry.originPricing) || sideHasPricing(entry.pricing);
-}
-
-/**
- * A single pricing-diff event captured at merge time. Persisted to
- * `<manifest-dir>/anomalies.json` so consumers can surface "rate moved
- * unexpectedly" as a UI signal without polling for every merge.
- */
-export interface PricingAnomaly {
-	ts: number;
-	/** Stable model key, e.g. `anthropic:claude-opus-4-7`. */
-	key: string;
-	/** Which rate moved: `input`, `output`, `cacheRead`, `cacheWrite`, `cacheWrite1h`. */
-	field: "input" | "output" | "cacheRead" | "cacheWrite" | "cacheWrite1h";
-	/** Whether the change was on `originPricing` (direct) or `pricing` (proxy). */
-	side: "origin" | "proxy";
-	previous: number;
-	current: number;
-	/** Signed fractional delta, e.g. -0.5 = 50% drop, +1.0 = doubled. */
-	deltaPct: number;
-	/** True when either snapshot carried a promo_override tag for this model. */
-	promo: boolean;
-}
-
-const ANOMALY_DELTA_THRESHOLD = 0.25; // 25% in either direction
-const ANOMALY_RETENTION_MS = 30 * 86_400_000; // 30 days
-const ANOMALY_MAX_ENTRIES = 5_000; // cap so the file can't grow unbounded
-const ANOMALY_FILE = "anomalies.json";
-
-/** Compare prev vs fresh manifests and emit one anomaly per rate-field
- *  that moved more than ANOMALY_DELTA_THRESHOLD. Both directions count
- *  (a 90% rate drop is just as suspicious as a 90% jump). */
-function hasPromoFlag(entry: { capabilities?: string[]; rawCapabilities?: string[] } | undefined): boolean {
-	if (!entry) return false;
-	const caps = entry.rawCapabilities ?? entry.capabilities ?? [];
-	return caps.includes("promo_override");
-}
-
-function detectPricingAnomalies(previous: DiscoverySnapshotV1 | null, fresh: DiscoverySnapshotV1): PricingAnomaly[] {
-	if (!previous?.models) return [];
-	const prevByKey = new Map<string, (typeof previous.models)[number]>();
-	for (const m of previous.models) {
-		if (m.key) prevByKey.set(m.key, m);
-	}
-	const ts = Date.now();
-	const anomalies: PricingAnomaly[] = [];
-
-	type RateBlock =
-		| {
-				inputPerMillion?: number;
-				outputPerMillion?: number;
-				cacheReadPerMillion?: number;
-				cacheWritePerMillion?: number;
-				cacheWrite1hPerMillion?: number;
-		  }
-		| null
-		| undefined;
-	const fields: { name: PricingAnomaly["field"]; key: keyof NonNullable<RateBlock> }[] = [
-		{ name: "input", key: "inputPerMillion" },
-		{ name: "output", key: "outputPerMillion" },
-		{ name: "cacheRead", key: "cacheReadPerMillion" },
-		{ name: "cacheWrite", key: "cacheWritePerMillion" },
-		{ name: "cacheWrite1h", key: "cacheWrite1hPerMillion" },
-	];
-	const sides: {
-		name: PricingAnomaly["side"];
-		pick: (m: { pricing?: RateBlock; originPricing?: RateBlock }) => RateBlock;
-	}[] = [
-		{ name: "origin", pick: (m) => m.originPricing },
-		{ name: "proxy", pick: (m) => m.pricing },
-	];
-
-	for (const f of fresh.models ?? []) {
-		if (!f.key) continue;
-		const prev = prevByKey.get(f.key);
-		if (!prev) continue;
-		for (const side of sides) {
-			const a = side.pick(prev as { pricing?: RateBlock; originPricing?: RateBlock });
-			const b = side.pick(f as { pricing?: RateBlock; originPricing?: RateBlock });
-			if (!a || !b) continue;
-			for (const field of fields) {
-				const prevRate = a[field.key];
-				const newRate = b[field.key];
-				if (typeof prevRate !== "number" || typeof newRate !== "number") continue;
-				if (prevRate === 0) continue; // can't compute delta from zero baseline; skip
-				if (prevRate === newRate) continue;
-				const delta = (newRate - prevRate) / prevRate;
-				if (Math.abs(delta) < ANOMALY_DELTA_THRESHOLD) continue;
-				anomalies.push({
-					ts,
-					key: f.key,
-					field: field.name,
-					side: side.name,
-					previous: prevRate,
-					current: newRate,
-					deltaPct: delta,
-					promo: hasPromoFlag(prev) || hasPromoFlag(f),
-				});
-			}
-		}
-	}
-	return anomalies;
-}
-
-/**
- * Drop anomalies the log already ends on. A quarantined rate keeps the old
- * price in the manifest, so every export sees the same move again; logging
- * each one printed the same 172 lines on every run and pushed real changes
- * out of the capped log. A price that moves away and back is still logged.
- */
-export function unloggedAnomalies(existing: PricingAnomaly[], fresh: PricingAnomaly[]): PricingAnomaly[] {
-	const latest = new Map<string, PricingAnomaly>();
-	const id = (a: PricingAnomaly) => `${a.key}|${a.side}|${a.field}`;
-	for (const a of existing) latest.set(id(a), a);
-	return fresh.filter((a) => {
-		const last = latest.get(id(a));
-		return !last || last.previous !== a.previous || last.current !== a.current;
-	});
-}
-
-/** Append new anomalies to <manifestDir>/anomalies.json and return how many
- *  there were. Atomic write, rolling retention (30 days OR last 5000 entries,
- *  whichever is tighter). */
-async function appendAnomalies(manifestDir: string, detected: PricingAnomaly[]): Promise<number> {
-	const path = join(manifestDir, ANOMALY_FILE);
-	const cutoff = Date.now() - ANOMALY_RETENTION_MS;
-	let existing: PricingAnomaly[] = [];
-	try {
-		const { readFile } = await import("fs/promises");
-		const raw = await readFile(path, "utf-8");
-		const parsed = JSON.parse(raw) as { anomalies?: PricingAnomaly[] };
-		if (Array.isArray(parsed.anomalies)) existing = parsed.anomalies;
-	} catch {
-		// missing or unreadable — start fresh
-	}
-	const fresh = unloggedAnomalies(existing, detected);
-	if (fresh.length === 0) return 0;
-	const all = [...existing, ...fresh].filter((a) => a.ts >= cutoff).slice(-ANOMALY_MAX_ENTRIES);
-	const tmp = `${path}.${randomBytes(4).toString("hex")}.tmp`;
-	try {
-		await writeFile(tmp, JSON.stringify({ schemaVersion: 1, anomalies: all }, null, 2), {
-			encoding: "utf-8",
-			mode: 0o600,
-		});
-		await rename(tmp, path);
-	} catch (err) {
-		await unlink(tmp).catch(() => {});
-		throw err;
-	}
-	return fresh.length;
-}
-
 async function discoverProvider(
 	state: RegistryState,
 	dependencies: DiscoveryDependencies,
 	discoverer: ProviderDiscoverer,
 	timeout: number,
 	degraded: DiscoveryError[],
+	sharedKeys: SharedKeyLedger,
 ): Promise<ProviderInfo | null> {
 	const breaker = state.healthTracker.breaker(discoverer.providerId);
-	const startedAt = Date.now();
 
 	if (!breaker.canExecute()) {
 		const stale = await StaleCachePolicy.getWithStale<ProviderInfo>(
@@ -1210,14 +440,26 @@ async function discoverProvider(
 		return stale?.data ?? null;
 	}
 
-	const explicitKey = getProviderConfig(state.config, discoverer.providerId)?.apiKey;
-	const credential = dependencies.resolveCredential
-		? await dependencies.resolveCredential(discoverer.providerId, explicitKey)
-		: dependencies.fallbackCredential(discoverer.providerId, explicitKey);
+	const credential = await resolveProviderCredential(state, dependencies, discoverer.providerId);
+	state.credentialStamps.set(discoverer.providerId, credentialStamp(credential));
+	return discoverWithCredential(state, dependencies, discoverer, timeout, degraded, sharedKeys, credential);
+}
+
+async function discoverWithCredential(
+	state: RegistryState,
+	dependencies: DiscoveryDependencies,
+	discoverer: ProviderDiscoverer,
+	timeout: number,
+	degraded: DiscoveryError[],
+	sharedKeys: SharedKeyLedger,
+	credential: CredentialResult,
+): Promise<ProviderInfo | null> {
+	const breaker = state.healthTracker.breaker(discoverer.providerId);
+	const startedAt = Date.now();
+	const isPlan = getProviderDescriptor(discoverer.providerId)?.subscriptionPlan === true;
+	if (isPlan && (credential.source === "none" || state.config.keyless)) return null;
 
 	try {
-		// Cloud discoverers fall back to ambient credentials (the AWS chain, gcloud)
-		// whatever credential they're given, so keyless mode has its own path there.
 		const keylessPath = state.config.keyless ? discoverer.discoverKeyless?.bind(discoverer) : undefined;
 		const models = keylessPath ? await keylessPath() : await discoverer.discover(credential, { timeout });
 		breaker.onSuccess();
@@ -1225,6 +467,7 @@ async function discoverProvider(
 			latencyMs: Date.now() - startedAt,
 			errorType: null,
 		});
+		if (credential.shared && credential.envVar) sharedKeys.accepted.add(credential.envVar);
 
 		return {
 			id: discoverer.providerId,
@@ -1237,6 +480,15 @@ async function discoverProvider(
 		};
 	} catch (error: unknown) {
 		const errorMessage = error instanceof Error ? error.message : String(error);
+		if (credential.shared && credential.envVar && isTentativeKeyMiss(error)) {
+			if (!isPlanKeyUnverified(error)) {
+				const refusers = sharedKeys.refused.get(credential.envVar) ?? [];
+				refusers.push(discoverer.providerId);
+				sharedKeys.refused.set(credential.envVar, refusers);
+			}
+			if (isPlan) return null;
+			return listedWithoutKey(state, discoverer, timeout);
+		}
 		breaker.onFailure(errorMessage);
 		dependencies.recordObservation(discoverer.providerId, {
 			latencyMs: Date.now() - startedAt,
@@ -1248,15 +500,23 @@ async function discoverProvider(
 			catalogCacheKey(`${CACHE_KEY_PREFIX}${discoverer.providerId}`),
 		);
 		if (stale) {
-			return stale.data;
+			if (credential.source === "none") {
+				return {
+					...stale.data,
+					authenticated: false,
+					credentialSource: "none",
+					unreachableReason: errorMessage,
+				};
+			}
+			degraded.push({
+				providerId: discoverer.providerId,
+				providerName: discoverer.providerName,
+				error: errorMessage,
+				timestamp: Date.now(),
+			});
+			return { ...stale.data, degradedReason: errorMessage, degradedSource: "cache" };
 		}
 
-		// A rejected or unreachable credentialed call says nothing about what
-		// the provider serves or charges — that is public. Without this, one
-		// expired key (or a China-region key tried against the international
-		// host) removed the provider's whole catalog from routing and pricing.
-		// The failure is still recorded, and the provider is reported as
-		// unauthenticated, because that is what it effectively is.
 		if (credential.source !== "none") {
 			try {
 				const models = await discoverer.discover({ source: "none" }, { timeout });
@@ -1275,6 +535,8 @@ async function discoverProvider(
 						credentialSource: "none",
 						models,
 						lastRefreshed: Date.now(),
+						degradedReason: errorMessage,
+						degradedSource: "catalog",
 					};
 				}
 			} catch {
@@ -1283,5 +545,68 @@ async function discoverProvider(
 		}
 
 		throw error;
+	}
+}
+
+interface SharedKeyLedger {
+	accepted: Set<string>;
+	refused: Map<string, string[]>;
+}
+
+function isPlanKeyUnverified(error: unknown): boolean {
+	return error instanceof Error && error.name === "PlanKeyUnverifiedError";
+}
+
+function isTentativeKeyMiss(error: unknown): boolean {
+	if (isPlanKeyUnverified(error)) return true;
+	return error instanceof Error && /API error:\s*40[13]\b/.test(error.message);
+}
+
+async function listedWithoutKey(
+	state: RegistryState,
+	discoverer: ProviderDiscoverer,
+	timeout: number,
+): Promise<ProviderInfo | null> {
+	try {
+		const models = await discoverer.discover({ source: "none" }, { timeout });
+		if (models.length > 0) {
+			return {
+				id: discoverer.providerId,
+				name: discoverer.providerName,
+				baseUrl: discoverer.baseUrl,
+				authenticated: false,
+				credentialSource: "none",
+				models,
+				lastRefreshed: Date.now(),
+			};
+		}
+	} catch {
+		/* fall back to the last good listing */
+	}
+	const stale = await StaleCachePolicy.getWithStale<ProviderInfo>(
+		state.cache,
+		catalogCacheKey(`${CACHE_KEY_PREFIX}${discoverer.providerId}`),
+	);
+	return stale ? { ...stale.data, authenticated: false, credentialSource: "none" } : null;
+}
+
+function reportRefusedSharedKeys(state: RegistryState, ledger: SharedKeyLedger): void {
+	for (const [envVar, refusers] of ledger.refused) {
+		if (ledger.accepted.has(envVar)) continue;
+		const families = new Set(refusers.map((id) => getSubscriptionPlan(id)?.family ?? id));
+		const hint = families.has("alibaba")
+			? " If it is an Alibaba Coding Plan key, set ALIBABA_CODING_PLAN_API_KEY instead: that host can't test a key."
+			: "";
+		const message = `${envVar} was refused by every provider that reads it: ${refusers.join(", ")} (API error: 401).${hint}`;
+		for (const id of refusers) {
+			const provider = state.providerMap.get(id);
+			if (provider) state.providerMap.set(id, { ...provider, degradedReason: message, degradedSource: "catalog" });
+		}
+		state.lastDiscoveryErrors.push({
+			providerId: refusers[0],
+			providerName: envVar,
+			error: message,
+			timestamp: Date.now(),
+		});
 	}
 }

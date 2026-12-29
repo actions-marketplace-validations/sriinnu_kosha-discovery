@@ -29,8 +29,10 @@ import {
 	renderTable,
 	YELLOW,
 } from "./cli-format.js";
+import { hasUnitPricing } from "./discovery-contract.js";
+import { isLocalProvider } from "./provider-catalog.js";
 import type { ModelRegistry } from "./registry.js";
-import type { ModelMode, ProviderInfo } from "./types.js";
+import type { ModelMode, ModelPricing, ProviderInfo } from "./types.js";
 
 // ---------------------------------------------------------------------------
 //  Shared helpers — exported so split modules can import them
@@ -75,7 +77,7 @@ const PRICING_TABLE_COLUMNS: Column[] = [
  */
 export function formatCredentialSource(provider: ProviderInfo): string {
 	if (!provider.credentialSource || provider.credentialSource === "none") {
-		return c(DIM, "none (local)");
+		return isLocalProvider(provider.id) ? c(DIM, "none (local)") : c(DIM, "none (public catalog)");
 	}
 	return `${provider.credentialSource}`;
 }
@@ -110,10 +112,10 @@ export async function ensureDiscovered(registry: ModelRegistry): Promise<void> {
 
 	if (usedCache) {
 		const age = formatRelativeTime(discoveredAt, beforeMs);
-		console.log(c(DIM, `Loaded ${totalModels} models from cache (${age}). Run "kosha update" to refresh.`));
+		console.error(c(DIM, `Loaded ${totalModels} models from cache (${age}). Run "kosha update" to refresh.`));
 	} else {
-		console.log(c(DIM, `Discovered ${totalModels} models from ${providers.length} providers.`));
-		console.log(c(DIM, `Saved to ~/.kosha/cache and exported manifest to ~/.kosha/registry.json`));
+		console.error(c(DIM, `Discovered ${totalModels} models from ${providers.length} providers.`));
+		console.error(c(DIM, `Saved to ~/.kosha/cache and exported manifest to ~/.kosha/registry.json`));
 	}
 }
 
@@ -127,15 +129,17 @@ export function modelRow(m: {
 	id: string;
 	mode: string;
 	contextWindow: number;
-	pricing?: { inputPerMillion: number; outputPerMillion: number };
+	pricing?: ModelPricing;
 }): string[] {
+	const unitOnly =
+		m.pricing && m.pricing.inputPerMillion === 0 && m.pricing.outputPerMillion === 0 && hasUnitPricing(m.pricing);
 	return [
 		c(CYAN, m.provider),
 		m.id,
 		m.mode,
 		formatContextWindow(m.contextWindow),
-		formatPrice(m.pricing?.inputPerMillion),
-		formatPrice(m.pricing?.outputPerMillion),
+		unitOnly ? c(YELLOW, "unit") : formatPrice(m.pricing?.inputPerMillion),
+		unitOnly ? c(YELLOW, "unit") : formatPrice(m.pricing?.outputPerMillion),
 	];
 }
 
@@ -149,22 +153,17 @@ function pricingRow(m: {
 	provider: string;
 	id: string;
 	mode: string;
-	pricing?: {
-		inputPerMillion: number;
-		outputPerMillion: number;
-		cacheReadPerMillion?: number;
-		cacheWritePerMillion?: number;
-		batchInputPerMillion?: number;
-		batchOutputPerMillion?: number;
-	};
+	pricing?: ModelPricing;
 }): string[] {
+	const unitOnly =
+		m.pricing && m.pricing.inputPerMillion === 0 && m.pricing.outputPerMillion === 0 && hasUnitPricing(m.pricing);
 	return [
 		c(CYAN, m.provider),
 		m.id,
 		m.mode,
 		formatPricingTier(m.pricing),
-		formatPrice(m.pricing?.inputPerMillion),
-		formatPrice(m.pricing?.outputPerMillion),
+		unitOnly ? c(YELLOW, "unit") : formatPrice(m.pricing?.inputPerMillion),
+		unitOnly ? c(YELLOW, "unit") : formatPrice(m.pricing?.outputPerMillion),
 		formatPrice(m.pricing?.cacheReadPerMillion),
 		formatPrice(m.pricing?.cacheWritePerMillion),
 		formatPrice(m.pricing?.batchInputPerMillion),
@@ -175,8 +174,18 @@ function pricingRow(m: {
 /** Print a provider summary line (used by discover & refresh). */
 function printProviderSummary(providers: ProviderInfo[]): void {
 	let totalModels = 0;
+	let degradedCount = 0;
 	for (const p of providers) {
 		totalModels += p.models.length;
+		if (p.degradedReason) {
+			// A rejected key used to print the same green tick as a working one.
+			degradedCount += 1;
+			console.log(
+				`  ${c(YELLOW, "!")} ${c(CYAN, p.name)}: ${p.models.length} models${c(DIM, ` (${degradedHint(p.degradedReason, p.degradedSource)})`)}`,
+			);
+			console.log(c(DIM, `      ${truncateReason(p.degradedReason)}`));
+			continue;
+		}
 		// Three-state indicator: green ✓ if models found, yellow ○ if no creds but
 		// provider is optional (e.g. Ollama not running), red ✗ if auth required but missing
 		const status =
@@ -191,6 +200,33 @@ function printProviderSummary(providers: ProviderInfo[]): void {
 	}
 	console.log(c(DIM, `\n${line("\u2500", 50)}`));
 	console.log(`${c(BOLD, String(totalModels))} models from ${c(BOLD, String(providers.length))} providers`);
+	if (degradedCount > 0) {
+		console.log(
+			c(
+				YELLOW,
+				`${degradedCount} provider${degradedCount === 1 ? "" : "s"} listed without a working live call — see \`kosha doctor\``,
+			),
+		);
+	}
+}
+
+/** Short reason for a degraded provider line. */
+export function degradedHint(reason: string, source?: "catalog" | "cache"): string {
+	const from =
+		source === "cache"
+			? "the last good listing"
+			: source === "catalog"
+				? "the public catalog"
+				: "the public catalog or cache";
+	return /API error:\s*40[13]\b/.test(reason)
+		? `key rejected, listed from ${from}`
+		: `live listing failed, listed from ${from}`;
+}
+
+/** One line of the provider's error, trimmed for a terminal. */
+export function truncateReason(reason: string, max = 160): string {
+	const flat = reason.replace(/\s+/g, " ").trim();
+	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
 // ── discover ─────────────────────────────────────────────────────────────
@@ -203,8 +239,19 @@ function printProviderSummary(providers: ProviderInfo[]): void {
  * @param flags     CLI flags (supports `--json`).
  */
 export async function cmdDiscover(registry: ModelRegistry, flags: Record<string, string | boolean>): Promise<void> {
-	console.log(c(DIM, "Discovering providers and models..."));
-	const providers = await registry.discover();
+	const forceRefresh = flags.refresh === true || flags.force === true;
+	const providerFilter = typeof flags.provider === "string" ? flags.provider : undefined;
+	// stdout is the JSON under --json; progress would break `| jq`.
+	if (!flags.json) {
+		console.log(c(DIM, forceRefresh ? "Refreshing providers and models..." : "Discovering providers and models..."));
+	}
+	let providers: ProviderInfo[];
+	if (forceRefresh) {
+		await registry.refresh(providerFilter);
+		providers = registry.providers_list();
+	} else {
+		providers = await registry.discover(providerFilter ? { providers: [providerFilter] } : undefined);
+	}
 
 	if (flags.json) {
 		console.log(JSON.stringify(registry.toJSON(), null, 2));
@@ -227,14 +274,16 @@ export async function cmdDiscover(registry: ModelRegistry, flags: Record<string,
  */
 export async function cmdLatest(registry: ModelRegistry, flags: Record<string, string | boolean>): Promise<void> {
 	const provider = typeof flags.provider === "string" ? flags.provider : undefined;
-	console.log(
-		c(
-			DIM,
-			provider
-				? `Fetching latest details for provider "${provider}"...`
-				: "Fetching latest details for all providers...",
-		),
-	);
+	if (!flags.json) {
+		console.log(
+			c(
+				DIM,
+				provider
+					? `Fetching latest details for provider "${provider}"...`
+					: "Fetching latest details for all providers...",
+			),
+		);
+	}
 
 	const result = await registry.fetchLatestDetails({
 		providers: provider ? [provider] : undefined,
@@ -262,7 +311,7 @@ export async function cmdLatest(registry: ModelRegistry, flags: Record<string, s
  * @param flags     CLI flags (supports `--json`).
  */
 export async function cmdEnrich(registry: ModelRegistry, flags: Record<string, string | boolean>): Promise<void> {
-	console.log(c(DIM, "Re-enriching cached models with LiteLLM pricing data..."));
+	if (!flags.json) console.log(c(DIM, "Re-enriching cached models with LiteLLM pricing data..."));
 	const result = await registry.enrichOnly();
 
 	if (result === null) {
@@ -407,11 +456,13 @@ export async function cmdProviders(registry: ModelRegistry, flags: Record<string
 	];
 
 	const rows = allProviders.map((p) => {
-		// Three-way status: authenticated, local (no creds needed), or missing
+		// Authenticated, local runtime without auth, public catalog, or missing credentials
 		const status = p.authenticated
 			? c(GREEN, "\u2713 authenticated")
 			: p.credentialSource === "none"
-				? c(GREEN, "\u2713 local")
+				? isLocalProvider(p.id)
+					? c(GREEN, "\u2713 local")
+					: c(YELLOW, "\u25cb public catalog")
 				: c(RED, "\u2717 no credentials");
 		return [c(CYAN, p.id), status, String(p.models.length), formatCredentialSource(p)];
 	});
@@ -429,7 +480,9 @@ export async function cmdProviders(registry: ModelRegistry, flags: Record<string
  */
 export async function cmdRefresh(registry: ModelRegistry, flags: Record<string, string | boolean>): Promise<void> {
 	const provider = typeof flags.provider === "string" ? flags.provider : undefined;
-	console.log(c(DIM, provider ? `Refreshing provider "${provider}"...` : "Refreshing all providers..."));
+	if (!flags.json) {
+		console.log(c(DIM, provider ? `Refreshing provider "${provider}"...` : "Refreshing all providers..."));
+	}
 	await registry.refresh(provider);
 
 	if (flags.json) {
@@ -479,7 +532,14 @@ export async function cmdServe(flags: Record<string, string | boolean>): Promise
 
 	// Dynamic import keeps Hono out of the critical path for non-serve commands
 	const { startServer } = await import("./server.js");
-	await startServer(port, host);
+	const { BudgetConfigError } = await import("./cost.js");
+	try {
+		await startServer(port, host);
+	} catch (err) {
+		if (!(err instanceof BudgetConfigError)) throw err;
+		console.error(c(RED, err.message));
+		process.exit(1);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -487,5 +547,5 @@ export async function cmdServe(flags: Record<string, string | boolean>): Promise
 // ---------------------------------------------------------------------------
 
 export { cmdModel, cmdResolve, cmdRoutes } from "./cli-cmd-model.js";
-export { cmdCapabilities, cmdCapable, cmdCheapest, cmdRanked, cmdRoles } from "./cli-cmd-query.js";
+export { cmdCapabilities, cmdCapable, cmdCheapest, cmdOffpeak, cmdRanked, cmdRoles } from "./cli-cmd-query.js";
 export { showHelp, showSplash, showVersion } from "./cli-help.js";

@@ -19,6 +19,7 @@ import { randomBytes } from "crypto";
 import { appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from "fs/promises";
 import { homedir } from "os";
 import { dirname, join, resolve } from "path";
+import { ONE_HOUR_TTL_SECONDS, resolvePricing, writeRateFor } from "./pricing-resolve.js";
 import { normalizeTokenUsage } from "./tally.js";
 import type { ModelCard } from "./types.js";
 
@@ -75,8 +76,11 @@ export function ledgerRowUsd(row: Pick<LedgerEntry, "estimatedUsd" | "actualUsd"
 	if (row.kind === "adjustment") {
 		return typeof row.adjustmentUsd === "number" && Number.isFinite(row.adjustmentUsd) ? row.adjustmentUsd : 0;
 	}
-	if (typeof row.actualUsd === "number" && Number.isFinite(row.actualUsd)) return row.actualUsd;
-	return typeof row.estimatedUsd === "number" && Number.isFinite(row.estimatedUsd) ? row.estimatedUsd : 0;
+	// A request never pays kosha back. Only an adjustment row (a reconciliation
+	// of an earlier estimate) may be negative; a negative request row means a
+	// bad price got through, and counting it would erase the month's budget.
+	if (typeof row.actualUsd === "number" && Number.isFinite(row.actualUsd)) return Math.max(0, row.actualUsd);
+	return typeof row.estimatedUsd === "number" && Number.isFinite(row.estimatedUsd) ? Math.max(0, row.estimatedUsd) : 0;
 }
 
 /** True for rows that represent a completed request (not a later correction). */
@@ -110,31 +114,79 @@ export type UsageShape = "openai" | "anthropic";
  * 0.5× input) when the catalog entry lacks explicit cache pricing, so a
  * cached request is never priced as if it were fully uncached.
  */
-export function actualCostFromUsage(model: ModelCard, rawUsage: unknown, shape: UsageShape): ActualUsageCost | null {
-	const pricing = model.pricing;
-	if (!pricing || typeof pricing.inputPerMillion !== "number" || typeof pricing.outputPerMillion !== "number")
-		return null;
+export function actualCostFromUsage(
+	model: ModelCard,
+	rawUsage: unknown,
+	shape: UsageShape,
+	at: Date | number = Date.now(),
+): ActualUsageCost | null {
+	const listed = model.pricing;
+	if (!listed || typeof listed.inputPerMillion !== "number" || typeof listed.outputPerMillion !== "number") return null;
+	if (!(listed.inputPerMillion >= 0 && listed.outputPerMillion >= 0)) return null;
 	if (!rawUsage || typeof rawUsage !== "object") return null;
-	const usage = normalizeTokenUsage(rawUsage as Record<string, unknown>);
+	const rawObj = rawUsage as Record<string, unknown>;
+	const hasNested = (parentKey: string, childKey: string): boolean => {
+		const parent = rawObj[parentKey];
+		return (
+			!!parent &&
+			typeof parent === "object" &&
+			!Array.isArray(parent) &&
+			typeof (parent as Record<string, unknown>)[childKey] === "number"
+		);
+	};
+	const rawOpenAiInputInclusive =
+		"prompt_tokens" in rawObj || "promptTokens" in rawObj || hasNested("input_tokens_details", "cached_tokens");
+	const rawOpenAiOutputInclusive =
+		"completion_tokens" in rawObj ||
+		"completionTokens" in rawObj ||
+		hasNested("output_tokens_details", "reasoning_tokens");
+	const alreadyNormalized = "inputTokens" in rawObj || "cachedInputTokens" in rawObj || "reasoningTokens" in rawObj;
+	const usage = normalizeTokenUsage(rawObj);
 	if (!usage) return null;
 
 	const cacheRead = usage.cachedInputTokens ?? 0;
 	const cacheWrite = usage.cacheWriteTokens ?? 0;
-	const uncachedInput = shape === "openai" ? Math.max(0, usage.inputTokens - cacheRead) : usage.inputTokens;
-	const readRate = pricing.cacheReadPerMillion ?? pricing.inputPerMillion * (shape === "anthropic" ? 0.1 : 0.5);
-	const writeRate = pricing.cacheWritePerMillion ?? (shape === "anthropic" ? pricing.inputPerMillion * 1.25 : 0);
-	// Cache writes are billed by lifetime, and the catalog rate is the short-TTL
-	// one. Price the 1-hour share at its own rate when the entry carries it,
-	// else at Anthropic's published 2× input — the same shape as the read/write
-	// ratio fallbacks above, and only for the usage convention that reports the
-	// split in the first place.
+	const reasoning = usage.reasoningTokens ?? 0;
+	// normalizeTokenUsage already subtracts cached/write/reasoning tokens for raw OpenAI
+	// inclusive payloads. Never double-subtract an already-disjoint canonical TokenUsage;
+	// only subtract when a caller explicitly passed unnormalized camelCase inclusive counts.
+	const uncachedInput =
+		rawOpenAiInputInclusive || alreadyNormalized
+			? usage.inputTokens
+			: shape === "openai"
+				? Math.max(0, usage.inputTokens - cacheRead - cacheWrite)
+				: usage.inputTokens;
+	const billableOutput =
+		rawOpenAiOutputInclusive || alreadyNormalized
+			? usage.outputTokens
+			: shape === "openai"
+				? Math.max(0, usage.outputTokens - reasoning)
+				: usage.outputTokens;
+	const promptTokens = uncachedInput + cacheRead + cacheWrite;
+	const pricing = resolvePricing(listed, { at, promptTokens });
+	// Catalogs write 0 for a cache rate they don't know, so a $0 cache read on
+	// paid input is treated as unknown, not free. Billing it at 0 would let
+	// cache-heavy traffic, most of an agent's input, through the budget unpriced.
+	const listedRead = pricing.cacheReadPerMillion;
+	const readRate =
+		typeof listedRead === "number" && (listedRead > 0 || pricing.inputPerMillion === 0)
+			? listedRead
+			: pricing.inputPerMillion * (shape === "anthropic" ? 0.1 : 0.5);
+	const writeRate =
+		pricing.cacheWritePerMillion ??
+		(pricing.cacheWriteBilling === "as-input"
+			? pricing.inputPerMillion
+			: shape === "anthropic"
+				? pricing.inputPerMillion * 1.25
+				: 0);
 	const cacheWrite1h = Math.max(0, Math.min(usage.cacheWrite1hTokens ?? 0, cacheWrite));
 	const write1hRate =
-		pricing.cacheWrite1hPerMillion ?? (shape === "anthropic" ? pricing.inputPerMillion * 2 : writeRate);
+		writeRateFor(pricing, ONE_HOUR_TTL_SECONDS) ?? (shape === "anthropic" ? pricing.inputPerMillion * 2 : writeRate);
 
 	const usd =
 		tokensTimesRate(uncachedInput, pricing.inputPerMillion) +
-		tokensTimesRate(usage.outputTokens, pricing.outputPerMillion) +
+		tokensTimesRate(billableOutput, pricing.outputPerMillion) +
+		tokensTimesRate(reasoning, pricing.reasoningOutputPerMillion ?? pricing.outputPerMillion) +
 		tokensTimesRate(cacheRead, readRate) +
 		tokensTimesRate(cacheWrite - cacheWrite1h, writeRate) +
 		tokensTimesRate(cacheWrite1h, write1hRate);
@@ -143,7 +195,7 @@ export function actualCostFromUsage(model: ModelCard, rawUsage: unknown, shape: 
 	return {
 		usd,
 		inputTokens: uncachedInput,
-		outputTokens: usage.outputTokens,
+		outputTokens: billableOutput + reasoning,
 		cacheReadTokens: cacheRead,
 		cacheWriteTokens: cacheWrite,
 	};
@@ -195,25 +247,39 @@ export interface CostEstimate {
  * when the model has no usable pricing — the caller should treat that as
  * "cost unknown" rather than free.
  */
-export function estimateRequestCost(model: ModelCard, requestBody: Record<string, unknown>): CostEstimate | null {
+export function estimateRequestCost(
+	model: ModelCard,
+	requestBody: Record<string, unknown>,
+	at: Date | number = Date.now(),
+): CostEstimate | null {
 	const pricing = model.pricing;
 	if (!pricing) return null;
 	if (typeof pricing.inputPerMillion !== "number" || typeof pricing.outputPerMillion !== "number") return null;
+	if (!(pricing.inputPerMillion >= 0 && pricing.outputPerMillion >= 0)) return null;
 
 	const inputTokens = approximateInputTokens(requestBody);
 	// `max_completion_tokens` is OpenAI's current spelling; `max_tokens` the legacy one.
 	const requestedOutput =
-		typeof requestBody.max_completion_tokens === "number" && requestBody.max_completion_tokens > 0
+		typeof requestBody.max_completion_tokens === "number" &&
+		Number.isFinite(requestBody.max_completion_tokens) &&
+		requestBody.max_completion_tokens > 0
 			? requestBody.max_completion_tokens
-			: typeof requestBody.max_tokens === "number" && requestBody.max_tokens > 0
+			: typeof requestBody.max_tokens === "number" &&
+					Number.isFinite(requestBody.max_tokens) &&
+					requestBody.max_tokens > 0
 				? requestBody.max_tokens
 				: undefined;
-	const expectedOutputTokens =
-		requestedOutput !== undefined ? Math.floor(requestedOutput) : DEFAULT_EXPECTED_OUTPUT_TOKENS;
+	// OpenAI bills every choice but shares the prompt.
+	const perChoice = requestedOutput !== undefined ? Math.floor(requestedOutput) : DEFAULT_EXPECTED_OUTPUT_TOKENS;
+	const n = requestBody.n;
+	const choices = typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 1;
+	const expectedOutputTokens = perChoice * choices;
+	if (!Number.isSafeInteger(expectedOutputTokens)) return null;
 
+	const resolved = resolvePricing(pricing, { at, promptTokens: inputTokens });
 	const estimatedUsd =
-		tokensTimesRate(inputTokens, pricing.inputPerMillion) +
-		tokensTimesRate(expectedOutputTokens, pricing.outputPerMillion);
+		tokensTimesRate(inputTokens, resolved.inputPerMillion) +
+		tokensTimesRate(expectedOutputTokens, resolved.outputPerMillion);
 
 	return { estimatedUsd, inputTokens, expectedOutputTokens };
 }
@@ -223,28 +289,68 @@ export function estimateRequestCost(model: ModelCard, requestBody: Record<string
  * array, falling back to total stringified body length. Intentionally
  * conservative (small CHARS_PER_TOKEN) so the estimate doesn't undershoot.
  */
+/** A rough per-image token charge: OpenAI bills a 1024px high-detail image at
+ *  about 765 tokens, and other providers land in the same range. */
+const TOKENS_PER_IMAGE = 800;
+
 function approximateInputTokens(body: Record<string, unknown>): number {
 	const messages = body.messages;
 	if (Array.isArray(messages)) {
 		let chars = 0;
+		let images = 0;
+		const countContent = (content: unknown) => {
+			// Walk nested Anthropic tool results without charging base64 as text.
+			const pending: unknown[] = [content];
+			while (pending.length) {
+				const part = pending.pop();
+				if (typeof part === "string") chars += part.length;
+				else if (Array.isArray(part)) {
+					for (const item of part) pending.push(item);
+				} else if (part && typeof part === "object") {
+					const block = part as Record<string, unknown>;
+					if (block.type === "tool_use" && block.input != null) chars += JSON.stringify(block.input).length;
+					else if (block.type === "tool_result") pending.push(block.content);
+					else if (block.type === "thinking" && typeof block.thinking === "string") chars += block.thinking.length;
+					else if (block.type === "document") {
+						const src = block.source as { data?: unknown; url?: unknown } | undefined;
+						if (typeof src?.data === "string") chars += src.data.length;
+						else if (typeof src?.url === "string") chars += src.url.length;
+						else chars += JSON.stringify(block).length;
+					} else if (typeof block.text === "string") chars += block.text.length;
+					else if (block.type === "image_url" || block.type === "input_image" || block.type === "image") images += 1;
+				}
+			}
+		};
 		for (const msg of messages) {
 			if (!msg || typeof msg !== "object") continue;
-			const content = (msg as { content?: unknown }).content;
-			if (typeof content === "string") {
-				chars += content.length;
-			} else if (Array.isArray(content)) {
-				for (const part of content) {
-					if (typeof part === "string") chars += part.length;
-					else if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
-						chars += (part as { text: string }).text.length;
-					}
+			countContent((msg as { content?: unknown }).content);
+			// Agent traffic: the arguments of earlier tool calls are input too.
+			const toolCalls = (msg as { tool_calls?: unknown }).tool_calls;
+			if (Array.isArray(toolCalls)) {
+				for (const call of toolCalls) {
+					const args = (call as { function?: { arguments?: unknown } } | null)?.function?.arguments;
+					if (typeof args === "string") chars += args.length;
 				}
 			}
 		}
-		if (chars > 0) return Math.ceil(chars / CHARS_PER_TOKEN);
+		countContent(body.system);
+		// Tool definitions are sent (and billed) on every request.
+		if (Array.isArray(body.tools)) chars += JSON.stringify(body.tools).length;
+		if (chars > 0 || images > 0) return Math.ceil(chars / CHARS_PER_TOKEN) + images * TOKENS_PER_IMAGE;
 	}
 	const fallback = JSON.stringify(body).length;
 	return Math.ceil(fallback / CHARS_PER_TOKEN);
+}
+
+/** A budget env var whose value kosha can't read as a plain dollar amount. */
+export class BudgetConfigError extends Error {
+	constructor(
+		readonly envVar: string,
+		readonly value: string,
+	) {
+		super(`${envVar}=${JSON.stringify(value)} is not a dollar amount (use digits, e.g. 50 or 12.5)`);
+		this.name = "BudgetConfigError";
+	}
 }
 
 /**
@@ -252,23 +358,37 @@ function approximateInputTokens(body: Record<string, unknown>): number {
  * configured — the proxy's budget gate then becomes a no-op. This cap is
  * global: it is always compared against total spend, never a tenant's slice,
  * so a caller cannot escape it by inventing a fresh tenant tag.
+ *
+ * `0` is a real budget: nothing paid goes through ($0 routes, like local
+ * runtimes and plans you hold, still do). A value that isn't plain digits
+ * (`$50`, `1,000`, `50usd`, `-3`) throws {@link BudgetConfigError} rather than
+ * quietly becoming "no budget" or the wrong one.
  */
 export function readMonthlyBudgetUsd(): number | null {
-	return readPositiveUsd(process.env.KOSHA_MONTHLY_BUDGET_USD);
+	return readBudgetUsd("KOSHA_MONTHLY_BUDGET_USD");
 }
 
 /**
  * Read `KOSHA_TENANT_BUDGET_USD` (if any): an additional per-tenant monthly
- * cap applied on top of the global one to requests that carry a tenant tag.
+ * cap applied on top of the global one. Requests without a tenant tag count
+ * as the {@link UNTAGGED_TENANT} tenant, so leaving the tag off doesn't skip
+ * the cap. Parsed like {@link readMonthlyBudgetUsd}.
  */
 export function readTenantBudgetUsd(): number | null {
-	return readPositiveUsd(process.env.KOSHA_TENANT_BUDGET_USD);
+	return readBudgetUsd("KOSHA_TENANT_BUDGET_USD");
 }
 
-function readPositiveUsd(raw: string | undefined): number | null {
-	if (!raw) return null;
-	const parsed = Number.parseFloat(raw);
-	return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+/** The tenant an untagged request is billed to while a tenant cap is set. */
+export const UNTAGGED_TENANT = "untagged";
+
+function readBudgetUsd(envVar: string): number | null {
+	const raw = process.env[envVar];
+	if (raw === undefined || raw.trim() === "") return null;
+	const value = raw.trim();
+	if (!/^\d+(\.\d+)?$/.test(value)) throw new BudgetConfigError(envVar, raw);
+	const parsed = Number(value);
+	if (!Number.isFinite(parsed)) throw new BudgetConfigError(envVar, raw);
+	return parsed;
 }
 
 /**
@@ -291,7 +411,8 @@ export async function readSpendForMonth(
 	// The month partition is the hot path; the legacy file is the fallback
 	// for pre-partitioning history. Order matters only for readability —
 	// both are filtered by the same ts window below.
-	const sources = [partitionPathFor(ledgerPath, nowMs), ledgerPath];
+	const partitionPath = partitionPathFor(ledgerPath, nowMs);
+	const sources = resolve(partitionPath) === resolve(ledgerPath) ? [partitionPath] : [partitionPath, ledgerPath];
 	let total = 0;
 	for (const file of sources) {
 		let raw: string;
@@ -303,20 +424,36 @@ export async function readSpendForMonth(
 			if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
 			throw err;
 		}
+		let corruptLines = 0;
 		for (const line of raw.split("\n")) {
 			if (!line) continue;
-			let row: LedgerEntry;
+			let parsed: unknown;
 			try {
-				row = JSON.parse(line) as LedgerEntry;
+				parsed = JSON.parse(line);
 			} catch {
-				continue; // skip corrupt lines, don't crash budget enforcement
+				corruptLines += 1;
+				continue;
 			}
+			if (
+				!parsed ||
+				typeof parsed !== "object" ||
+				Array.isArray(parsed) ||
+				typeof (parsed as { ts?: unknown }).ts !== "number" ||
+				!Number.isFinite((parsed as { ts: number }).ts)
+			) {
+				corruptLines += 1;
+				continue;
+			}
+			const row = parsed as LedgerEntry;
 			if (row.ts < cutoffStart || row.ts >= cutoffEnd) continue;
 			if (tenant && row.tenant !== tenant) continue;
 			total += ledgerRowUsd(row);
 		}
+		if (corruptLines > 0) {
+			console.warn(`[kosha] skipped ${corruptLines} malformed ledger line(s) in ${file}`);
+		}
 	}
-	return total;
+	return Math.max(0, total);
 }
 
 /** Strip control characters and bound length on a ledger string field. The
@@ -431,16 +568,9 @@ export async function trimLedgerPartitions(
 	return removed;
 }
 
-/**
- * Append one ledger entry atomically. The entry is written to the monthly
- * partition for its own `ts` (`ledger-YYYY-MM.jsonl`), keeping each file
- * bounded to a single month so budget reads don't scan the full history.
- *
- * Writes are append-only so concurrent processes don't clobber each other.
- * A best-effort atomic create-and-rename is used if the first append hits
- * ENOENT, so a fresh install comes up cleanly. After the write we run a
- * best-effort retention trim so old partitions age out without a cron job.
- */
+const TRIM_INTERVAL_MS = 60 * 60 * 1000;
+const lastTrimByTarget = new Map<string, number>();
+
 export async function appendLedgerEntry(entry: LedgerEntry, ledgerPath = currentLedgerPath()): Promise<void> {
 	await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
 	const partPath = partitionPathFor(ledgerPath, entry.ts);
@@ -457,12 +587,17 @@ export async function appendLedgerEntry(entry: LedgerEntry, ledgerPath = current
 		await writeFile(tmp, line, { encoding: "utf-8", mode: 0o600 });
 		await rename(tmp, partPath);
 	}
-	// Opportunistic, best-effort retention sweep. Housekeeping must never
-	// break the append — the ledger is observability.
-	try {
-		await trimLedgerPartitions(ledgerPath, entry.ts);
-	} catch {
-		// swallowed
+	// Opportunistic, best-effort retention sweep at most once per hour per ledger + retention config.
+	const now = Date.now();
+	const trimKey = `${ledgerPath}:${process.env.KOSHA_LEDGER_RETENTION_MONTHS ?? ""}`;
+	const lastTrimAt = lastTrimByTarget.get(trimKey) ?? 0;
+	if (now - lastTrimAt >= TRIM_INTERVAL_MS) {
+		lastTrimByTarget.set(trimKey, now);
+		try {
+			await trimLedgerPartitions(ledgerPath, entry.ts);
+		} catch {
+			// swallowed
+		}
 	}
 }
 

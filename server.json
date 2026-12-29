@@ -2,22 +2,31 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.sriinnu/kosha-discovery",
   "title": "Kosha Model Discovery",
-  "description": "Tells your agent which model to use and what it costs, across 46 providers and local runtimes.",
+  "description": "Shows model choices and costs across 48 providers, 22 subscription plans and local runtimes.",
   "websiteUrl": "https://github.com/sriinnu/kosha-discovery",
   "repository": {
     "url": "https://github.com/sriinnu/kosha-discovery",
     "source": "github"
   },
-  "version": "1.13.0",
+  "version": "1.21.1",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@sriinnu/kosha-discovery",
-      "version": "1.13.0",
+      "version": "1.21.1",
+      "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
       },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "valueHint": "mcp",
+          "value": "mcp",
+          "description": "Run the MCP server over stdio. Without this argument the CLI prints usage help."
+        }
+      ],
       "environmentVariables": [
         {
           "name": "ANTHROPIC_API_KEY",

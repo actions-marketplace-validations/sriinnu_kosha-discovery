@@ -10,14 +10,29 @@
  * @module cli-cmd-model
  */
 
-import type { ModelRegistry } from "./registry.js";
-import {
-	BOLD, CYAN, DIM, GREEN, RED, YELLOW,
-	c, formatBatchDiscount, formatNumber, formatPrice, formatTimestamp,
-	renderTable,
-} from "./cli-format.js";
-import type { Column } from "./cli-format.js";
 import { ensureDiscovered } from "./cli-commands.js";
+import type { Column } from "./cli-format.js";
+import {
+	BOLD,
+	CYAN,
+	c,
+	DIM,
+	formatBatchDiscount,
+	formatNumber,
+	formatPrice,
+	formatTimestamp,
+	GREEN,
+	RED,
+	renderTable,
+	YELLOW,
+} from "./cli-format.js";
+import { planScheduleLine, pricingDetail } from "./cli-pricing-detail.js";
+import { isPlanBilled } from "./discovery/free-tier.js";
+import { isRetired } from "./lifecycle.js";
+import { resolvePricing } from "./pricing-resolve.js";
+import { getProviderCacheBehavior } from "./provider-catalog.js";
+import type { ModelRegistry } from "./registry.js";
+import type { ModelPricing } from "./types.js";
 
 // ── model (detail view) ─────────────────────────────────────────────────
 
@@ -32,8 +47,15 @@ import { ensureDiscovered } from "./cli-commands.js";
  * @param idOrAlias  A model id, display name, or alias.
  * @param flags      CLI flags (supports `--json`).
  */
-export async function cmdModel(registry: ModelRegistry, idOrAlias: string, flags: Record<string, string | boolean>): Promise<void> {
-	if (!idOrAlias) { console.error(c(RED, "Usage: kosha model <id|alias>")); process.exit(1); }
+export async function cmdModel(
+	registry: ModelRegistry,
+	idOrAlias: string,
+	flags: Record<string, string | boolean>,
+): Promise<void> {
+	if (!idOrAlias) {
+		console.error(c(RED, "Usage: kosha model <id|alias>"));
+		process.exit(1);
+	}
 
 	await ensureDiscovered(registry);
 	const model = registry.model(idOrAlias);
@@ -42,12 +64,14 @@ export async function cmdModel(registry: ModelRegistry, idOrAlias: string, flags
 		// Fuzzy fallback — substring match across id, name, and aliases so users
 		// can type fragments like "sonnet" without knowing the full canonical ID.
 		const needle = idOrAlias.toLowerCase();
-		const fuzzy = registry.models().filter(
-			(m) =>
-				m.id.toLowerCase().includes(needle) ||
-				m.name.toLowerCase().includes(needle) ||
-				m.aliases.some((a) => a.toLowerCase().includes(needle)),
-		);
+		const fuzzy = registry
+			.models()
+			.filter(
+				(m) =>
+					m.id.toLowerCase().includes(needle) ||
+					m.name.toLowerCase().includes(needle) ||
+					m.aliases.some((a) => a.toLowerCase().includes(needle)),
+			);
 
 		if (fuzzy.length === 1) return cmdModel(registry, fuzzy[0].id, flags);
 		if (fuzzy.length > 1) {
@@ -59,56 +83,136 @@ export async function cmdModel(registry: ModelRegistry, idOrAlias: string, flags
 		process.exit(1);
 	}
 
-	if (flags.json) { console.log(JSON.stringify(model, null, 2)); return; }
+	if (flags.json) {
+		console.log(JSON.stringify(model, null, 2));
+		return;
+	}
 
 	const providerName = registry.provider(model.provider)?.name ?? model.provider;
-	const pricingStr = model.pricing
-		? `${formatPrice(model.pricing.inputPerMillion)} / ${formatPrice(model.pricing.outputPerMillion)} per million tokens (in/out)`
-		: c(DIM, "unknown");
+	const resolved = model.pricing ? resolvePricing(model.pricing) : undefined;
+	const pricingStr = resolved
+		? `${formatPrice(resolved.inputPerMillion)} / ${formatPrice(resolved.outputPerMillion)} per million tokens (in/out)${resolved.band ? ` [prompt ${resolved.band.inclusive ? ">=" : ">"} ${resolved.band.aboveInputTokens.toLocaleString()} tokens]` : ""}`
+		: isPlanBilled(model)
+			? c(DIM, "included in the subscription plan (no per-token price)")
+			: c(DIM, "unknown");
 	// Cache pricing is optional — only displayed when the model has it
-	const cacheStr = model.pricing?.cacheReadPerMillion !== undefined
-		? `\nCache Pricing: ${formatPrice(model.pricing.cacheReadPerMillion)} read / ${formatPrice(model.pricing.cacheWritePerMillion)} write per million tokens`
+	// Cache writes by lifetime, long-prompt bands, dated changes and the cited page.
+	const cacheStr = pricingDetail(model.pricing, (text) => text);
+	const planDiscountLine = model.planSchedule
+		? `\n${c(BOLD, "Plan Discount:")} ${planScheduleLine(model.planSchedule)}\n${c(BOLD, "Discount Source:")} ${model.planSchedule.source}${model.planSchedule.notes ? `\n${c(BOLD, "Discount Notes:")} ${model.planSchedule.notes}` : ""}`
 		: "";
+	const unitPricingStr = formatUnitPricingLines(model.pricing);
 	// Reasoning pricing is optional — shown when providers expose it.
-	const reasoningStr = model.pricing?.reasoningInputPerMillion !== undefined || model.pricing?.reasoningOutputPerMillion !== undefined
-		? `\nReasoning Pricing: ${formatPrice(model.pricing?.reasoningInputPerMillion)} in / ${formatPrice(model.pricing?.reasoningOutputPerMillion)} out per million tokens`
-		: "";
-		// Batch API pricing — shown when providers offer async batch discounts.
-		const batchDiscount = formatBatchDiscount(model.pricing);
-		const batchStr = model.pricing?.batchInputPerMillion !== undefined || model.pricing?.batchOutputPerMillion !== undefined
-			? `\nBatch Pricing: ${formatPrice(model.pricing?.batchInputPerMillion)} in / ${formatPrice(model.pricing?.batchOutputPerMillion)} out per million tokens${batchDiscount ? ` ${batchDiscount}` : ""}`
+	const reasoningStr =
+		resolved?.reasoningInputPerMillion !== undefined || resolved?.reasoningOutputPerMillion !== undefined
+			? `\nReasoning Pricing: ${formatPrice(resolved?.reasoningInputPerMillion)} in / ${formatPrice(resolved?.reasoningOutputPerMillion)} out per million tokens`
 			: "";
-		const originPricingStr = model.originPricing
-		? `\nOrigin Pricing: ${formatPrice(model.originPricing.inputPerMillion)} / ${formatPrice(model.originPricing.outputPerMillion)} per million tokens (in/out)` +
-			((model.originPricing.reasoningInputPerMillion !== undefined || model.originPricing.reasoningOutputPerMillion !== undefined)
-				? `\nOrigin Reasoning Pricing: ${formatPrice(model.originPricing.reasoningInputPerMillion)} in / ${formatPrice(model.originPricing.reasoningOutputPerMillion)} out per million tokens`
+	// Batch API pricing — shown when providers offer async batch discounts.
+	const batchDiscount = formatBatchDiscount(resolved);
+	const batchStr =
+		resolved?.batchInputPerMillion !== undefined || resolved?.batchOutputPerMillion !== undefined
+			? `\nBatch Pricing: ${formatPrice(resolved?.batchInputPerMillion)} in / ${formatPrice(resolved?.batchOutputPerMillion)} out per million tokens${batchDiscount ? ` ${batchDiscount}` : ""}`
+			: "";
+	const resolvedOrigin = model.originPricing ? resolvePricing(model.originPricing) : undefined;
+	const serviceTiersStr =
+		resolved?.serviceTiers && Object.keys(resolved.serviceTiers).length > 0
+			? `\nService Tiers: ${Object.entries(resolved.serviceTiers)
+					.map(
+						([tier, r]) =>
+							`${tier} (${formatPrice(r.inputPerMillion)} / ${formatPrice(r.outputPerMillion)} in/out${r.cacheReadPerMillion !== undefined ? `, ${formatPrice(r.cacheReadPerMillion)} read` : ""})`,
+					)
+					.join("; ")}`
+			: "";
+	const originPricingStr = resolvedOrigin
+		? `\nOrigin Pricing: ${formatPrice(resolvedOrigin.inputPerMillion)} / ${formatPrice(resolvedOrigin.outputPerMillion)} per million tokens (in/out)` +
+			(resolvedOrigin.reasoningInputPerMillion !== undefined ||
+			resolvedOrigin.reasoningOutputPerMillion !== undefined
+				? `\nOrigin Reasoning Pricing: ${formatPrice(resolvedOrigin.reasoningInputPerMillion)} in / ${formatPrice(resolvedOrigin.reasoningOutputPerMillion)} out per million tokens`
 				: "") +
-			((model.originPricing.batchInputPerMillion !== undefined || model.originPricing.batchOutputPerMillion !== undefined)
-				? `\nOrigin Batch Pricing: ${formatPrice(model.originPricing.batchInputPerMillion)} in / ${formatPrice(model.originPricing.batchOutputPerMillion)} out per million tokens`
+			(resolvedOrigin.batchInputPerMillion !== undefined || resolvedOrigin.batchOutputPerMillion !== undefined
+				? `\nOrigin Batch Pricing: ${formatPrice(resolvedOrigin.batchInputPerMillion)} in / ${formatPrice(resolvedOrigin.batchOutputPerMillion)} out per million tokens`
 				: "")
 		: "";
+	const evidenceSources = model.priceEvidence?.map((entry) => entry.source).filter(Boolean) ?? [];
+	const provenanceLine =
+		model.pricingSource || evidenceSources.length > 0
+			? `\n${c(BOLD, "Price Provenance:")} ${[model.pricingSource, evidenceSources.length > 0 ? `witnesses: ${evidenceSources.join(", ")}` : undefined].filter(Boolean).join(" | ")}`
+			: "";
+	const statusLine =
+		model.status && model.status !== "active"
+			? `\n${c(BOLD, "Status:")} ${model.status}${model.deprecationDate ? ` (sunset ${model.deprecationDate})` : ""}${model.replacedBy ? ` -> ${model.replacedBy}` : ""}`
+			: model.deprecationDate
+				? `\n${c(BOLD, "Sunset:")} ${model.deprecationDate}${model.replacedBy ? ` -> ${model.replacedBy}` : ""}`
+				: "";
+	const cacheBehavior = getProviderCacheBehavior(model.provider);
+	const cacheBehaviorLine = cacheBehavior ? `\n${c(BOLD, "Cache Behavior:")} ${cacheBehavior.mode}` : "";
+	const priceHoldFlags = (model.rawCapabilities ?? []).filter(
+		(tag) => tag === "pricing_quarantined" || tag === "pricing_sources_disagree" || tag === "pricing_single_source",
+	);
+	const priceWarningLine =
+		priceHoldFlags.length > 0 ? `\n${c(YELLOW, "Price Warning:")} ${priceHoldFlags.join(", ")}` : "";
+	const dialectParts = [
+		model.toolDialect ? `tool dialect: ${model.toolDialect}` : undefined,
+		model.supportsParallelToolCalls !== undefined ? `parallel tools: ${model.supportsParallelToolCalls}` : undefined,
+		model.structuredOutputModes?.length ? `structured output: ${model.structuredOutputModes.join(", ")}` : undefined,
+	].filter(Boolean);
+	const dialectLine = dialectParts.length > 0 ? `\n${c(BOLD, "Tooling:")} ${dialectParts.join(" · ")}` : "";
 
 	// Origin provider line: only shown when distinct from the serving-layer provider
-	const originLine = model.originProvider && model.originProvider !== model.provider
-		? `\n${c(BOLD, "Origin Provider:")} ${c(CYAN, model.originProvider)}`
-		: "";
+	const originLine =
+		model.originProvider && model.originProvider !== model.provider
+			? `\n${c(BOLD, "Origin Provider:")} ${c(CYAN, model.originProvider)}`
+			: "";
 	// Region and project ID are only shown when present (Bedrock / Vertex models)
 	const regionLine = model.region ? `\n${c(BOLD, "Region:")} ${model.region}` : "";
 	const projectLine = model.projectId ? `\n${c(BOLD, "Project ID:")} ${model.projectId}` : "";
 
-	console.log(`
+	console.log(
+		`
 ${c(BOLD, "Model:")} ${model.id}
 ${c(BOLD, "Name:")} ${model.name}
 ${c(BOLD, "Provider:")} ${providerName}${originLine}${regionLine}${projectLine}
-${c(BOLD, "Mode:")} ${model.mode}
+${c(BOLD, "Mode:")} ${model.mode}${statusLine}
 ${c(BOLD, "Aliases:")} ${model.aliases.length > 0 ? model.aliases.join(", ") : c(DIM, "none")}
-${c(BOLD, "Context Window:")} ${model.contextWindow > 0 ? formatNumber(model.contextWindow) + " tokens" : c(DIM, "unknown")}
+${c(BOLD, "Context Window:")} ${model.contextWindow > 0 ? `${formatNumber(model.contextWindow)} tokens` : c(DIM, model.source === "api" ? "unknown (the provider doesn't say, and no catalog lists it yet)" : "unknown")}
 ${c(BOLD, "Max Output:")} ${model.maxOutputTokens > 0 ? formatNumber(model.maxOutputTokens) + " tokens" : c(DIM, "unknown")}${model.dimensions ? `\n${c(BOLD, "Dimensions:")} ${formatNumber(model.dimensions)}` : ""}
-${c(BOLD, "Capabilities:")} ${model.capabilities.join(", ")}
-${c(BOLD, "Pricing:")} ${pricingStr}${cacheStr}${reasoningStr}${batchStr}${originPricingStr}
+${c(BOLD, "Capabilities:")} ${model.capabilities.join(", ")}${dialectLine}
+${c(BOLD, "Pricing:")} ${pricingStr}${planDiscountLine}${cacheStr}${unitPricingStr}${reasoningStr}${batchStr}${serviceTiersStr}${originPricingStr}${provenanceLine}${priceWarningLine}${cacheBehaviorLine}
 ${c(BOLD, "Source:")} ${model.source}
+${c(BOLD, "Released:")} ${model.releaseDate ?? c(DIM, "unknown (no catalog dates it yet)")}
 ${c(BOLD, "Discovered:")} ${formatTimestamp(model.discoveredAt)}
-`.trim());
+`.trim(),
+	);
+}
+
+function formatUnitPricingLines(pricing: ModelPricing | undefined): string {
+	if (!pricing) return "";
+	const parts: string[] = [];
+	if (pricing.imageOutputPerImage !== undefined) parts.push(`${formatPrice(pricing.imageOutputPerImage)}/image out`);
+	if (pricing.imageInputPerImage !== undefined) parts.push(`${formatPrice(pricing.imageInputPerImage)}/image in`);
+	if (pricing.audioInputPerMillion !== undefined || pricing.audioOutputPerMillion !== undefined) {
+		parts.push(
+			`${formatPrice(pricing.audioInputPerMillion)} / ${formatPrice(pricing.audioOutputPerMillion)} per M audio tokens (in/out)`,
+		);
+	}
+	if (pricing.audioInputPerSecond !== undefined) parts.push(`${formatPrice(pricing.audioInputPerSecond)}/s audio in`);
+	if (pricing.audioOutputPerSecond !== undefined) parts.push(`${formatPrice(pricing.audioOutputPerSecond)}/s audio out`);
+	if (pricing.videoInputPerMillion !== undefined) parts.push(`${formatPrice(pricing.videoInputPerMillion)} per M video tokens in`);
+	if (pricing.videoInputPerSecond !== undefined) parts.push(`${formatPrice(pricing.videoInputPerSecond)}/s video in`);
+	if (pricing.videoOutputPerSecond !== undefined) parts.push(`${formatPrice(pricing.videoOutputPerSecond)}/s video out`);
+	if (pricing.inputPerMillionCharacters !== undefined || pricing.outputPerMillionCharacters !== undefined) {
+		parts.push(
+			`${formatPrice(pricing.inputPerMillionCharacters)} / ${formatPrice(pricing.outputPerMillionCharacters)} per M chars (in/out)`,
+		);
+	}
+	if (pricing.requestPerThousand !== undefined) parts.push(`${formatPrice(pricing.requestPerThousand)}/1K requests`);
+	if (pricing.webSearchPerThousandRequests !== undefined) {
+		parts.push(`${formatPrice(pricing.webSearchPerThousandRequests)}/1K web searches`);
+	}
+	if (pricing.mapsSearchPerThousandRequests !== undefined) {
+		parts.push(`${formatPrice(pricing.mapsSearchPerThousandRequests)}/1K maps searches`);
+	}
+	return parts.length > 0 ? `\nUnit Pricing: ${parts.join(", ")}` : "";
 }
 
 // ── resolve ──────────────────────────────────────────────────────────────
@@ -121,8 +225,15 @@ ${c(BOLD, "Discovered:")} ${formatTimestamp(model.discoveredAt)}
  * @param alias     The alias string to resolve.
  * @param flags     CLI flags (supports `--json`).
  */
-export async function cmdResolve(registry: ModelRegistry, alias: string, flags: Record<string, string | boolean>): Promise<void> {
-	if (!alias) { console.error(c(RED, "Usage: kosha resolve <alias>")); process.exit(1); }
+export async function cmdResolve(
+	registry: ModelRegistry,
+	alias: string,
+	flags: Record<string, string | boolean>,
+): Promise<void> {
+	if (!alias) {
+		console.error(c(RED, "Usage: kosha resolve <alias>"));
+		process.exit(1);
+	}
 
 	await ensureDiscovered(registry);
 	const resolved = registry.resolve(alias);
@@ -161,24 +272,29 @@ export async function cmdResolve(registry: ModelRegistry, alias: string, flags: 
 	}
 
 	if (model?.pricing) {
-		const base = `${formatPrice(model.pricing.inputPerMillion)} / ${formatPrice(model.pricing.outputPerMillion)} per M tokens (in/out)`;
+		const resolvedPricing = resolvePricing(model.pricing);
+		const base = `${formatPrice(resolvedPricing.inputPerMillion)} / ${formatPrice(resolvedPricing.outputPerMillion)} per M tokens (in/out)`;
 		console.log(`${c(DIM, "Pricing:")} ${base}`);
-		if (model.pricing.cacheReadPerMillion !== undefined || model.pricing.cacheWritePerMillion !== undefined) {
-			const read = model.pricing.cacheReadPerMillion !== undefined
-				? formatPrice(model.pricing.cacheReadPerMillion)
-				: c(DIM, "\u2014");
-			const write = model.pricing.cacheWritePerMillion !== undefined
-				? formatPrice(model.pricing.cacheWritePerMillion)
-				: c(DIM, "\u2014");
+		if (resolvedPricing.cacheReadPerMillion !== undefined || resolvedPricing.cacheWritePerMillion !== undefined) {
+			const read =
+				resolvedPricing.cacheReadPerMillion !== undefined
+					? formatPrice(resolvedPricing.cacheReadPerMillion)
+					: c(DIM, "\u2014");
+			const write =
+				resolvedPricing.cacheWritePerMillion !== undefined
+					? formatPrice(resolvedPricing.cacheWritePerMillion)
+					: c(DIM, "\u2014");
 			console.log(`${c(DIM, "Cache:  ")} ${read} read / ${write} write per M tokens`);
 		}
-		if (model.pricing.batchInputPerMillion !== undefined || model.pricing.batchOutputPerMillion !== undefined) {
-			const bIn = model.pricing.batchInputPerMillion !== undefined
-				? formatPrice(model.pricing.batchInputPerMillion)
-				: c(DIM, "\u2014");
-			const bOut = model.pricing.batchOutputPerMillion !== undefined
-				? formatPrice(model.pricing.batchOutputPerMillion)
-				: c(DIM, "\u2014");
+		if (resolvedPricing.batchInputPerMillion !== undefined || resolvedPricing.batchOutputPerMillion !== undefined) {
+			const bIn =
+				resolvedPricing.batchInputPerMillion !== undefined
+					? formatPrice(resolvedPricing.batchInputPerMillion)
+					: c(DIM, "\u2014");
+			const bOut =
+				resolvedPricing.batchOutputPerMillion !== undefined
+					? formatPrice(resolvedPricing.batchOutputPerMillion)
+					: c(DIM, "\u2014");
 			console.log(`${c(DIM, "Batch:  ")} ${bIn} in / ${bOut} out per M tokens`);
 		}
 	}
@@ -199,13 +315,23 @@ export async function cmdResolve(registry: ModelRegistry, alias: string, flags: 
  * @param modelId    Canonical model ID or alias to look up.
  * @param flags      CLI flags (supports `--json`).
  */
-export async function cmdRoutes(registry: ModelRegistry, modelId: string, flags: Record<string, string | boolean>): Promise<void> {
-	if (!modelId) { console.error(c(RED, "Usage: kosha routes <model-id|alias>")); process.exit(1); }
+export async function cmdRoutes(
+	registry: ModelRegistry,
+	modelId: string,
+	flags: Record<string, string | boolean>,
+): Promise<void> {
+	if (!modelId) {
+		console.error(c(RED, "Usage: kosha routes <model-id|alias>"));
+		process.exit(1);
+	}
 
 	await ensureDiscovered(registry);
 	const routes = registry.modelRouteInfo(modelId);
 
-	if (flags.json) { console.log(JSON.stringify(routes, null, 2)); return; }
+	if (flags.json) {
+		console.log(JSON.stringify(routes, null, 2));
+		return;
+	}
 
 	if (routes.length === 0) {
 		console.error(c(RED, `No routes found for model: "${modelId}"`));
@@ -225,7 +351,7 @@ export async function cmdRoutes(registry: ModelRegistry, modelId: string, flags:
 	];
 
 	const rows = routes.map((route) => [
-		route.isPreferred ? c(GREEN, "*") : route.isDirect ? c(CYAN, "\u00B7") : " ",
+		isRetired(route.model) ? c(RED, "x") : route.isPreferred ? c(GREEN, "*") : route.isDirect ? c(CYAN, "\u00B7") : " ",
 		c(CYAN, route.provider),
 		route.model.id,
 		route.model.region ?? c(DIM, "\u2014"),
@@ -236,10 +362,21 @@ export async function cmdRoutes(registry: ModelRegistry, modelId: string, flags:
 		formatPrice(route.model.pricing?.outputPerMillion),
 	]);
 
-	console.log(`\n${c(BOLD, routes[0].model.name)} ${c(DIM, `(${routes.length} route${routes.length !== 1 ? "s" : ""})`)}\n`);
+	console.log(
+		`\n${c(BOLD, routes[0].model.name)} ${c(DIM, `(${routes.length} route${routes.length !== 1 ? "s" : ""})`)}\n`,
+	);
 	console.log(renderTable(columns, rows));
 	const preferred = routes.find((route) => route.isPreferred);
 	if (preferred) {
 		console.log(c(DIM, `\nPreferred route: ${preferred.provider} (${preferred.baseUrl ?? "base URL unknown"})`));
+	}
+	const retired = routes.filter((route) => isRetired(route.model)).length;
+	if (retired > 0) {
+		console.log(
+			c(
+				DIM,
+				`${retired === routes.length ? "Every route" : `${retired} route(s)`} marked x is past its sunset and no longer served.`,
+			),
+		);
 	}
 }

@@ -6,6 +6,7 @@
  * @module
  */
 
+export { listOpenCodeModels } from "./opencode-cli.js";
 export { AliasResolver, DEFAULT_ALIASES } from "./aliases.js";
 export { KoshaCache } from "./cache.js";
 export type { CatalogEnvelope, CatalogReport, CatalogSource, ResolvedCatalogSource } from "./catalog-source.js";
@@ -38,6 +39,7 @@ export {
 	isRequestRow,
 	LEDGER_PATH_ENV,
 	ledgerRowUsd,
+	BudgetConfigError,
 	readMonthlyBudgetUsd,
 	readSpendForMonth,
 	readTenantBudgetUsd,
@@ -66,6 +68,25 @@ export {
 } from "./discovery-contract.js";
 export { inferParallelToolCalls, inferStructuredOutputModes, inferToolDialect } from "./model-features.js";
 export { extractModelVersion, extractOriginProvider, normalizeModelId } from "./normalize.js";
+export type {
+	PaygScheduleStatus,
+	PlanDiscountStatus,
+	ResolvedPricing,
+	ResolveOptions,
+	ScheduleWindowStatus,
+} from "./pricing-resolve.js";
+export {
+	activePlanMultiplier,
+	isInPeakWindow,
+	nextScheduleTransition,
+	pricingAsOf,
+	pricingForSchedule,
+	resolvePaygScheduleDiscount,
+	resolvePlanDiscount,
+	resolvePricing,
+	resolveScheduleStatus,
+	writeRateFor,
+} from "./pricing-resolve.js";
 export type { ProviderDescriptor } from "./provider-catalog.js";
 export {
 	getProviderDescriptor,
@@ -76,10 +97,13 @@ export {
 } from "./provider-catalog.js";
 export { ModelRegistry } from "./registry.js";
 export type { RankedRoute, RouteHealth, RouteStrategy } from "./registry-routing.js";
+export { providerAccess, routeAccessHint } from "./route-access.js";
 export {
 	parseRouteStrategy,
 	ROUTE_STRATEGIES,
 } from "./registry-routing.js";
+export type { HeldSnapshotPrice, SnapshotGateResult } from "./snapshot-gate.js";
+export { gateSnapshot } from "./snapshot-gate.js";
 export type {
 	NormalizedTokenUsage,
 	TallyCall,
@@ -91,8 +115,11 @@ export type {
 export { estimateUsdCost, normalizeTokenUsage, tallyCosts } from "./tally.js";
 export { inferTokenizerFamily } from "./tokenizer-family.js";
 export type {
+	CacheWriteTier,
 	CapabilitySummary,
 	CheapestModelMatch,
+	RouteAccess,
+	UncallableReason,
 	CheapestModelOptions,
 	CheapestModelResult,
 	ComputeTarget,
@@ -110,6 +137,10 @@ export type {
 	ModelRoleCard,
 	ModelRouteInfo,
 	ModelStatus,
+	PlanDiscountSchedule,
+	PricingBand,
+	PricingChange,
+	PricingCitation,
 	PricingMetric,
 	PricingSchedule,
 	ProviderCredentialPrompt,
@@ -119,6 +150,7 @@ export type {
 	ProviderRoleInfo,
 	ProviderTransport,
 	RoleQueryOptions,
+	ScheduleWindow,
 	StructuredOutputMode,
 	ToolDialect,
 } from "./types.js";

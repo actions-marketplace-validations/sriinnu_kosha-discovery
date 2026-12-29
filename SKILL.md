@@ -1,6 +1,6 @@
 # kosha-discovery — Skill Reference
 
-Reference for agents and scripts that use `@sriinnu/kosha-discovery` (कोश, "treasury"). It discovers the model lists of 25 providers and local runtimes, resolves credentials, fills in pricing and limits, and exposes the result as a library, CLI, HTTP API, OpenAI-compatible proxy, and MCP server.
+Reference for agents and scripts that use `@sriinnu/kosha-discovery` (कोश, "treasury"). It discovers the model lists of 48 providers, 22 subscription plans and local runtimes, resolves credentials, fills in pricing and limits, and exposes the result as a library, CLI, HTTP API, OpenAI-compatible proxy, and MCP server.
 
 Use it to: list available models, pick the cheapest model for a task, rank routes by latency or reliability, check which providers are authenticated, resolve aliases, or forward a chat request through a provider you hold a key for while tracking spend.
 
@@ -44,7 +44,9 @@ kosha.model("sonnet")                              // ModelCard | undefined; ali
 kosha.resolve("opus")                              // "claude-opus-5" — alias → canonical ID (input returned unchanged if unknown)
 kosha.modelRoutes("claude-opus-5")                 // ModelCard[] — every serving route
 kosha.modelRouteInfo("claude-opus-5")              // routes with isDirect / isPreferred / baseUrl
-kosha.cheapestModels({ role: "embeddings", limit: 3 })   // { matches, missingCredentials, priceMetric, … }
+kosha.cheapestModels({ role: "embeddings", limit: 3 })   // { matches, missingCredentials, priceMetric, … }; each match says `callable`
+kosha.cheapestModels({ role: "embeddings", callableOnly: true })  // only routes you can call now
+kosha.routeAccess("groq")                                 // { callable, credentialSource, keyVerified, uncallableReason? }
 kosha.rankedRoutes({ mode: "chat", capability: "tool_use" }, "reliable")  // "cheapest" | "fastest" | "reliable" | "balanced"
 kosha.providerRouteHealth("groq")                  // breaker state, p95 latency, reliability score
 kosha.provider("anthropic")                        // ProviderInfo | undefined
@@ -66,7 +68,7 @@ const json = kosha.toJSON();                       // serializable state
 const restored = ModelRegistry.fromJSON(json);     // no network
 ```
 
-Other exports worth knowing: `DEFAULT_ALIASES`, `normalizeModelId`, `extractOriginProvider`, `inferToolDialect`, `inferStructuredOutputModes`, `parseClaudeGeneration` and the `claude*` predicates, `estimateRequestCost`, `actualCostFromUsage`, `readSpendForMonth`, `translateOpenAIToAnthropic`, `translateAnthropicStreamToOpenAI`. `@sriinnu/kosha-discovery/tally` is a zero-dependency token-usage + USD tally for browser and edge code.
+Other exports worth knowing: `DEFAULT_ALIASES`, `normalizeModelId`, `extractOriginProvider`, `inferToolDialect`, `inferStructuredOutputModes`, `parseClaudeGeneration` and the `claude*` predicates, `estimateRequestCost`, `actualCostFromUsage`, `readSpendForMonth`, `resolvePlanDiscount`, `resolvePaygScheduleDiscount`, `resolveScheduleStatus`, `activePlanMultiplier`, `nextScheduleTransition`, `translateOpenAIToAnthropic`, `translateAnthropicStreamToOpenAI`. `@sriinnu/kosha-discovery/tally` is a zero-dependency token-usage + USD tally for browser and edge code.
 
 ---
 
@@ -83,7 +85,8 @@ kosha providers                         # auth state + credential source per pro
 kosha roles [--role x]                  # provider → model → roles
 kosha capabilities                      # alias: caps
 kosha capable <capability> [--provider x] [--limit n]
-kosha cheapest [--role x] [--capability x] [--provider x] [--limit n] [--price-metric input|output|blended] [--include-unpriced]
+kosha cheapest [--role x] [--capability x] [--provider x] [--limit n] [--price-metric input|output|blended] [--include-unpriced] [--mine]
+kosha offpeak [--provider x] [--active] [--mine]   # active & upcoming off-peak discounts (plan & PAYG)
 kosha latest [--provider x]             # force-fetch the newest provider details and print them
 kosha refresh [--provider x]            # alias: update
 kosha enrich                            # re-run pricing enrichment on the cache
@@ -102,7 +105,7 @@ Start with `kosha serve --port 3000` or `PORT=3000 node dist/server.js`. Binds `
 
 ```
 GET  /api/models?provider=&originProvider=&mode=&capability=   → { models, count }   (invalid mode → 400)
-GET  /api/models/cheapest?role=&capability=&provider=&limit=&priceMetric=&includeUnpriced=
+GET  /api/models/cheapest?role=&capability=&provider=&limit=&priceMetric=&includeUnpriced=&callable=
 GET  /api/models/:idOrAlias                → card + baseUrl + version + isDirectProvider
 GET  /api/models/:idOrAlias/routes         → { model, preferredProvider, routes }
 GET  /api/roles?role=                      → { providers, count, modelCount, missingCredentials }
@@ -111,6 +114,7 @@ GET  /api/providers                        → summaries (no model arrays)
 GET  /api/providers/:id                    → provider with models
 GET  /api/resolve/:alias                   → { alias, resolved, isAlias }
 GET  /api/discovery-errors                 → { errors, count, hasErrors }
+GET  /api/pricing-anomalies                → { anomalies, count }
 GET  /api/discovery                        → stable v1 snapshot (docs/discovery-plane-v1.md)
 GET  /api/discovery/delta?sinceCursor=     → changes since a cursor
 GET  /api/discovery/watch                  → SSE stream of changes
@@ -125,9 +129,11 @@ POST /api/refresh  { "provider"?: "x" }    → re-discover; gated by KOSHA_PROXY
 ```
 GET  /proxy/v1/models                      → OpenAI-shaped list of forwardable chat models
 POST /proxy/v1/chat/completions            → OpenAI chat-completions body
+POST /proxy/v1/embeddings                  → OpenAI embeddings body
+POST /proxy/v1/messages                    → Native Anthropic Messages body
 ```
 
-`model` is a canonical ID, an alias, or a selector: `kosha:cheapest`, `kosha:fastest`, `kosha:reliable`, `kosha:balanced`, optionally with `[filters]` — a capability tag, `<N>k` minimum context, `provider:<id>` — e.g. `kosha:cheapest[tool_use,128k,provider:groq]`.
+`model` is a canonical ID, an alias, or a selector: `kosha:cheapest`, `kosha:fastest`, `kosha:reliable`, `kosha:balanced`, optionally with `[filters]` — one or more capability tags, `<N>k` minimum context, `provider:<id>` — e.g. `kosha:cheapest[vision,tool_use,128k,provider:groq]`.
 
 - Candidates are ranked and tried in order (max 3 fetches); 5xx / network errors fail over, 4xx is returned as-is. `x-kosha-attempt-chain` lists `provider:status` per attempt.
 - Anthropic routes are translated to and from `/v1/messages`: streaming, tools, `image_url`, `response_format` (json_schema on Claude 4.5+), `reasoning_effort`. Sampling params are dropped on generations that reject them; every lossy mapping is listed in `x-kosha-wire-notes`. Audio input and non-function tools fail over to an OpenAI-compatible route for the same model, or `422` if none is credentialed.
@@ -146,15 +152,23 @@ Full reference: `docs/api.md`.
 | Tool | Arguments |
 |---|---|
 | `kosha_query_models` | `provider`, `mode`, `capability`, `limit` |
-| `kosha_cheapest_model` | `capability`, `min_context_k`, `provider`, `limit` |
-| `kosha_ranked_routes` | `strategy` (required), `capability`, `min_context_k`, `provider`, `limit` |
+| `kosha_cheapest_model` | `capability`, `min_context_k`, `provider`, `limit`, `include_uncallable` |
+| `kosha_ranked_routes` | `strategy` (required), `capability`, `min_context_k`, `provider`, `limit`, `include_uncallable` |
+
+Both MCP tools return only routes you can call unless `include_uncallable: true`. `kosha_cheapest_model` adds `cheapestOverall` when the cheapest route needs a key you lack, with `toCall` naming the env var.
 | `kosha_model_detail` | `model` |
 | `kosha_model_routes` | `model` |
 | `kosha_resolve_alias` | `alias` |
 | `kosha_provider_health` | `provider` |
 | `kosha_context_strategy` | `model`, `current_tokens`, `expected_output_tokens`, `expected_remaining_turns` |
+| `kosha_compare_models` | `models` |
+| `kosha_estimate_cost` | `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `service_tier` |
+| `kosha_pricing_anomalies` | `provider`, `limit` |
+| `kosha_list_providers` | `authenticated_only` |
+| `kosha_offpeak_status` | `provider`, `active_only`, `include_uncallable`, `limit` |
+| `kosha_refresh_registry` | `provider` |
 
-Tool execution failures come back as `isError: true` results; unknown tools or bad arguments are JSON-RPC `-32602`. Details: `docs/mcp.md`.
+Also exposes MCP resources (`kosha://snapshot`, `kosha://providers`, `kosha://anomalies`). Tool execution failures come back as `isError: true` results; malformed JSON-RPC requests return `-32600`; unknown tools or bad arguments return `-32602`. Details: `docs/mcp.md`.
 
 ---
 
@@ -171,6 +185,7 @@ ModelCard {
   contextWindow: number;         // 1000000
   maxOutputTokens: number;       // 128000
   pricing?: ModelPricing;        // { inputPerMillion, outputPerMillion, cacheReadPerMillion?, cacheWritePerMillion?, batchInputPerMillion?, longContextInputPerMillion?, … } — USD per 1M tokens
+  planSchedule?: PlanDiscountSchedule; // optional off-peak quota discount schedule on subscription-plan models (Alibaba Token Plan, Z.AI, BigModel, MiniMax)
   pricingSource?: "provider-live" | "litellm" | "static-seed" | "missing";
   aliases: string[];             // ["sonnet", "sonnet-5.5"]
   status?: "active" | "preview" | "deprecated" | "retired";

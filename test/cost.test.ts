@@ -42,6 +42,33 @@ function model(pricing?: { input: number; output: number }): ModelCard {
 }
 
 describe("estimateRequestCost", () => {
+	it("reserves each completion but counts the shared prompt once", () => {
+		const m = model({ input: 3, output: 15 });
+		const body = { messages: [{ role: "user", content: "test" }], n: 4 };
+		expect(estimateRequestCost(m, { ...body, max_tokens: 1000 })).toMatchObject({
+			inputTokens: 2,
+			expectedOutputTokens: 4000,
+			estimatedUsd: 0.060006,
+		});
+		expect(estimateRequestCost(m, body)?.expectedOutputTokens).toBe(2048);
+		expect(estimateRequestCost(m, { ...body, n: 0 })?.expectedOutputTokens).toBe(512);
+		expect(estimateRequestCost(m, { ...body, n: Number.MAX_SAFE_INTEGER })).toBeNull();
+	});
+
+	it("includes native tool calls, results and images in the prompt estimate", () => {
+		const m = model({ input: 1, output: 2 });
+		const count = (block: object) =>
+			estimateRequestCost(m, {
+				messages: [{ content: "test" }, { content: [block] }],
+			})?.inputTokens ?? 0;
+		const long = "x".repeat(35000);
+		expect(count({ type: "tool_use", input: { file: long } })).toBeGreaterThan(10000);
+		expect(count({ type: "tool_result", content: long })).toBeGreaterThan(10000);
+		expect(count({ type: "tool_result", content: [{ type: "text", text: long }, { type: "image" }] })).toBeGreaterThan(
+			10800,
+		);
+	});
+
 	it("returns null when the model has no pricing", () => {
 		expect(estimateRequestCost(model(), { messages: [] })).toBeNull();
 	});
@@ -291,11 +318,15 @@ describe("readMonthlyBudgetUsd", () => {
 		process.env.KOSHA_MONTHLY_BUDGET_USD = "12.5";
 		expect(readMonthlyBudgetUsd()).toBe(12.5);
 	});
-	it("returns null for a non-positive or NaN value", () => {
-		process.env.KOSHA_MONTHLY_BUDGET_USD = "-3";
-		expect(readMonthlyBudgetUsd()).toBeNull();
-		process.env.KOSHA_MONTHLY_BUDGET_USD = "abc";
-		expect(readMonthlyBudgetUsd()).toBeNull();
+	it("reads 0 as a real budget, not as no budget", () => {
+		process.env.KOSHA_MONTHLY_BUDGET_USD = "0";
+		expect(readMonthlyBudgetUsd()).toBe(0);
+	});
+	it("throws on anything that isn't a plain dollar amount, instead of failing open", () => {
+		for (const bad of ["-3", "abc", "$50", "1,000", "50usd", "1e3", "Infinity"]) {
+			process.env.KOSHA_MONTHLY_BUDGET_USD = bad;
+			expect(() => readMonthlyBudgetUsd(), bad).toThrow(/not a dollar amount/);
+		}
 	});
 });
 

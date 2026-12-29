@@ -44,24 +44,27 @@ import { timingSafeEqual } from "node:crypto";
 import { serve } from "@hono/node-server";
 import { Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { readMonthlyBudgetUsd, readSpendForMonth } from "./cost.js";
+import { readMonthlyBudgetUsd, readSpendForMonth, readTenantBudgetUsd } from "./cost.js";
 import { registerDiscoveryRoutes } from "./discovery-routes.js";
 import { isMainModule } from "./entry.js";
 import { extractModelVersion, normalizeModelId } from "./normalize.js";
-import { registerProxyRoutes, snapshotProxyMetrics } from "./proxy.js";
+import { normalizeProviderId } from "./provider-catalog.js";
+import { registerProxyRoutes, drainPendingLedgerWrites, snapshotProxyMetrics } from "./proxy.js";
 import { ModelRegistry } from "./registry.js";
+import { redactSecrets } from "./security.js";
 import type { CheapestModelOptions, ModelMode, RoleQueryOptions } from "./types.js";
 
-const MODEL_MODES: readonly ModelMode[] = ["chat", "embedding", "image", "video", "audio", "moderation", "rerank"];
+const MODEL_MODES: readonly ModelMode[] = [
+	"chat",
+	"embedding",
+	"image",
+	"video",
+	"audio",
+	"moderation",
+	"rerank",
+	"judgment",
+];
 const PRICE_METRICS: readonly NonNullable<CheapestModelOptions["priceMetric"]>[] = ["input", "output", "blended"];
-
-/**
- * Set to true when the boot-time discovery pass threw and the server bound on
- * cached/partial state instead. Surfaced via /health and the
- * `kosha_discovery_degraded` /metrics gauge so an operator knows the catalog
- * is stale and a /api/refresh is needed.
- */
-let registryBootDegraded = false;
 
 /** Loopback addresses the standalone server treats as "safe without a token". */
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -94,6 +97,8 @@ export interface CreateServerOptions {
 	 * what a deliberately exposed server behind its own token wants.
 	 */
 	allowedHosts?: readonly string[] | "any";
+	/** Per-server boot status handle (shared with startServer's background refresh timer). */
+	bootStatus?: { degraded: boolean };
 }
 
 /** Proxy bodies carry base64 images; 32 MiB matches Anthropic's own request cap. */
@@ -252,16 +257,13 @@ export function createServer(
 	options: CreateServerOptions = {},
 ): Hono {
 	const app = new Hono();
+	const bootStatus = options.bootStatus ?? { degraded: false };
 
 	app.use("*", browserGuard(options.allowedHosts ?? allowedHostsFromEnv()));
-	// Bounded before any route buffers a body: `req.json()` reads it whole.
-	app.use("/proxy/*", bodyLimit({ maxSize: PROXY_BODY_LIMIT_BYTES, onError: bodyTooLarge }));
-	app.use("/api/refresh", bodyLimit({ maxSize: REFRESH_BODY_LIMIT_BYTES, onError: bodyTooLarge }));
 
 	// ── Operator token gate (opt-in via KOSHA_PROXY_TOKEN) ──────────────
-	// Registered before the routes it protects so it runs first. Covers the
-	// two surfaces that spend money or trigger outbound work on the
-	// operator's behalf: the OpenAI-compatible proxy and manual re-discovery.
+	// Registered before bodyLimit and protected routes so unauthenticated
+	// requests cannot buffer up to 32 MiB before receiving 401.
 	const requireOperatorToken: MiddlewareHandler = async (ctx, next) => {
 		if (!proxyRequestAuthorized({ get: (name) => ctx.req.header(name) })) {
 			return ctx.json(
@@ -280,6 +282,10 @@ export function createServer(
 	};
 	app.use("/proxy/*", requireOperatorToken);
 	app.use("/api/refresh", requireOperatorToken);
+
+	// Bounded before any route buffers a body: `req.json()` reads it whole.
+	app.use("/proxy/*", bodyLimit({ maxSize: PROXY_BODY_LIMIT_BYTES, onError: bodyTooLarge }));
+	app.use("/api/refresh", bodyLimit({ maxSize: REFRESH_BODY_LIMIT_BYTES, onError: bodyTooLarge }));
 
 	registerDiscoveryRoutes(app, registry);
 	registerProxyRoutes(app, registry, shutdownSignal);
@@ -387,15 +393,21 @@ export function createServer(
 			outputWeight,
 			includeUnpriced: includeUnpricedRaw === "true",
 			minContextWindow: minContext,
+			// Every match says whether you can call it. `cheapest` stays the
+			// market's cheapest in 1.x (callers depend on it); ?callable=true
+			// asks for routes you can call only.
+			callableOnly: ["true", "1"].includes(ctx.req.query("callable") ?? ""),
 		};
 
 		const result = registry.cheapestModels(options);
 		const message =
 			result.matches.length > 0
 				? undefined
-				: result.missingCredentials.length > 0
-					? "No priced models found. Add credentials for one of the missing providers."
-					: "No priced models found for the requested filters.";
+				: result.includedInPlans.length > 0
+					? "No priced models matched; matching models are included in your plans (see includedInPlans)."
+					: result.missingCredentials.length > 0
+						? "No priced models found. Add credentials for one of the missing providers."
+						: "No priced models found for the requested filters.";
 
 		return ctx.json({
 			...result,
@@ -406,12 +418,17 @@ export function createServer(
 
 	// Provider/model role matrix for assistant planners and model routers.
 	app.get("/api/roles", (ctx) => {
+		const rawMode = ctx.req.query("mode");
+		const mode = parseMode(rawMode);
+		if (rawMode && !mode) {
+			return ctx.json({ error: `Invalid mode "${rawMode}". Expected one of: ${MODEL_MODES.join(", ")}` }, 400);
+		}
 		const options: RoleQueryOptions = {
 			role: ctx.req.query("role") ?? undefined,
 			capability: ctx.req.query("capability") ?? undefined,
 			provider: ctx.req.query("provider") ?? undefined,
 			originProvider: ctx.req.query("originProvider") ?? undefined,
-			mode: parseMode(ctx.req.query("mode")),
+			mode,
 		};
 
 		const providers = registry.providerRoles(options);
@@ -475,12 +492,16 @@ export function createServer(
 		}
 
 		const provider = registry.provider(model.provider);
+		const origin = model.originProvider ?? model.provider;
 		return ctx.json({
 			...model,
 			baseUrl: provider?.baseUrl,
 			version: extractModelVersion(model.id),
-			resolvedOriginProvider: model.originProvider ?? model.provider,
-			isDirectProvider: !model.originProvider || model.originProvider === model.provider,
+			resolvedOriginProvider: origin,
+			isDirectProvider:
+				!model.originProvider ||
+				(normalizeProviderId(model.originProvider) ?? model.originProvider) ===
+					(normalizeProviderId(model.provider) ?? model.provider),
 		});
 	});
 
@@ -535,11 +556,28 @@ export function createServer(
 	// POST /api/refresh triggers a fresh discovery pass. Optionally
 	// accepts { provider: "anthropic" } to refresh only one provider.
 	app.post("/api/refresh", async (ctx) => {
-		const body = (await ctx.req.json().catch(() => ({}))) as Record<string, string | undefined>;
-		const providerId = body.provider;
+		const rawBody = await ctx.req.text();
+		let providerId: string | undefined;
+		if (rawBody.trim().length > 0) {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(rawBody);
+			} catch {
+				return ctx.json({ error: "request body must be valid JSON" }, 400);
+			}
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				return ctx.json({ error: "request body must be a JSON object" }, 400);
+			}
+			const rawProvider = (parsed as Record<string, unknown>).provider;
+			if (rawProvider !== undefined && typeof rawProvider !== "string") {
+				return ctx.json({ error: "provider must be a string" }, 400);
+			}
+			providerId = rawProvider;
+		}
 
 		try {
 			await registry.refresh(providerId);
+			bootStatus.degraded = false;
 			const providers = registry.providers_list();
 			const totalModels = providers.reduce((sum, p) => sum + p.models.length, 0);
 
@@ -573,11 +611,22 @@ export function createServer(
 	// Returns errors from the most recent discovery pass so operators
 	// can diagnose which providers failed and why.
 	app.get("/api/discovery-errors", (ctx) => {
-		const errors = registry.discoveryErrors();
+		const errors = registry.discoveryErrors().map((entry) => ({
+			...entry,
+			error: redactSecrets(entry.error),
+		}));
 		return ctx.json({
 			errors,
 			count: errors.length,
 			hasErrors: errors.length > 0,
+		});
+	});
+
+	app.get("/api/pricing-anomalies", async (ctx) => {
+		const anomalies = await registry.pricingAnomalies();
+		return ctx.json({
+			anomalies,
+			count: anomalies.length,
 		});
 	});
 
@@ -588,8 +637,8 @@ export function createServer(
 			// "degraded" when boot discovery threw and we bound on cached/partial
 			// state — load-balancer liveness/readiness probes need to see this
 			// so they stop routing to a node whose catalog went stale at boot.
-			status: registryBootDegraded ? "degraded" : "ok",
-			degraded: registryBootDegraded,
+			status: bootStatus.degraded ? "degraded" : "ok",
+			degraded: bootStatus.degraded,
 			models: registry.models().length,
 			providers: providers.length,
 			uptime: process.uptime(),
@@ -632,7 +681,7 @@ export function createServer(
 			"# HELP kosha_discovery_degraded 1 when boot discovery failed and the server is serving cached/partial state.",
 		);
 		lines.push("# TYPE kosha_discovery_degraded gauge");
-		lines.push(`kosha_discovery_degraded ${registryBootDegraded ? 1 : 0}`);
+		lines.push(`kosha_discovery_degraded ${bootStatus.degraded ? 1 : 0}`);
 
 		lines.push("# HELP kosha_provider_reliability Reliability score per provider in [0,1].");
 		lines.push("# TYPE kosha_provider_reliability gauge");
@@ -685,7 +734,12 @@ export function createServer(
 			// Unreadable ledger → omit the spend gauge rather than fail /metrics.
 		}
 		lines.push(`kosha_spend_usd_month ${monthSpend.toFixed(6)}`);
-		const budget = readMonthlyBudgetUsd();
+		let budget: number | null = null;
+		try {
+			budget = readMonthlyBudgetUsd();
+		} catch {
+			// A malformed budget is reported at boot and by the proxy; omit the gauges.
+		}
 		if (budget !== null) {
 			lines.push("# HELP kosha_budget_remaining_usd Remaining monthly budget in USD.");
 			lines.push("# TYPE kosha_budget_remaining_usd gauge");
@@ -729,26 +783,32 @@ export function createServer(
  *               reach the port.
  */
 export async function startServer(port = 3000, host?: string): Promise<void> {
+	// A budget that doesn't parse would make every proxied request fail with a
+	// 503; say so once, at start, instead of starting a proxy that can't serve.
+	readMonthlyBudgetUsd();
+	readTenantBudgetUsd();
 	const bindHost = resolveBindHost(host);
-	if (!isLoopbackHost(bindHost) && !process.env.KOSHA_PROXY_TOKEN) {
-		console.error(
-			`Warning: binding ${bindHost} with no KOSHA_PROXY_TOKEN set — the /proxy routes forward requests using ` +
-				"your provider API keys and are open to anyone who can reach this port. Set KOSHA_PROXY_TOKEN or bind 127.0.0.1.",
+	if (!isLoopbackHost(bindHost) && !process.env.KOSHA_PROXY_TOKEN && process.env.KOSHA_ALLOW_UNAUTHENTICATED !== "1") {
+		throw new Error(
+			`Refusing to bind non-loopback host ${bindHost} without KOSHA_PROXY_TOKEN. ` +
+				"Set KOSHA_PROXY_TOKEN, bind 127.0.0.1, or pass KOSHA_ALLOW_UNAUTHENTICATED=1 to override.",
 		);
 	}
-	const registry = new ModelRegistry(await ModelRegistry.loadConfigFile());
+	const loadedConfig = await ModelRegistry.loadConfigFile();
+	const registry = new ModelRegistry(loadedConfig);
 
 	console.log("Discovering providers and models...");
 	// Boot is fault-tolerant: if discovery throws (network outage on this host,
 	// every provider erroring at once, a corrupt cache) we still bind on
 	// whatever the registry cached and mark ourselves degraded. The worst time
 	// for the service to be down is during the outage it exists to observe.
+	const bootStatus = { degraded: false };
 	let providers = registry.providers_list();
 	try {
 		await registry.discover();
 		providers = registry.providers_list();
 	} catch (err) {
-		registryBootDegraded = true;
+		bootStatus.degraded = true;
 		const message = err instanceof Error ? err.message : String(err);
 		console.error(
 			`Warning: boot discovery failed (${message}); serving cached/partial state. POST /api/refresh to recover.`,
@@ -758,19 +818,16 @@ export async function startServer(port = 3000, host?: string): Promise<void> {
 
 	const totalModels = registry.models().length;
 	console.log(
-		`Found ${totalModels} models from ${providers.length} providers${registryBootDegraded ? " (degraded)" : ""}`,
+		`Found ${totalModels} models from ${providers.length} providers${bootStatus.degraded ? " (degraded)" : ""}`,
 	);
 
 	// Abort in-flight proxy fetches on shutdown so the server drains instead of
 	// dropping streams mid-response; the proxy threads this signal into every
 	// upstream fetch alongside its per-request timeout.
 	const shutdownController = new AbortController();
-	// DNS rebinding is an attack on loopback servers. A server bound to a
-	// network interface is reached under names kosha can't know (LAN IP,
-	// reverse proxy), so it skips the Host check unless KOSHA_ALLOWED_HOSTS
-	// lists them; the Origin check still applies.
-	const allowedHosts = isLoopbackHost(bindHost) || process.env.KOSHA_ALLOWED_HOSTS ? allowedHostsFromEnv() : "any";
-	const app = createServer(registry, shutdownController.signal, { allowedHosts });
+	// Enforce Host header validation unless KOSHA_ALLOWED_HOSTS=* explicitly disables it.
+	const allowedHosts = allowedHostsFromEnv();
+	const app = createServer(registry, shutdownController.signal, { allowedHosts, bootStatus });
 
 	// IPv6 literals need brackets in a URL; everything else prints as-is.
 	const urlHost = bindHost.includes(":") && !bindHost.startsWith("[") ? `[${bindHost}]` : bindHost;
@@ -792,16 +849,39 @@ export async function startServer(port = 3000, host?: string): Promise<void> {
 	console.log(`  GET  ${base}/proxy/v1/models`);
 	console.log(`  POST ${base}/proxy/v1/chat/completions`);
 
-	const server = serve({ fetch: app.fetch, port, hostname: bindHost });
+	const listenHost = bindHost.startsWith("[") && bindHost.endsWith("]") ? bindHost.slice(1, -1) : bindHost;
+	const server = serve({ fetch: app.fetch, port, hostname: listenHost });
+
+	const rawAutoRefresh = process.env.KOSHA_AUTO_REFRESH_MS;
+	const autoRefreshMs =
+		rawAutoRefresh !== undefined
+			? Number(rawAutoRefresh)
+			: Math.max(60_000, Math.min(loadedConfig.cacheTtlMs ?? 6 * 60 * 60 * 1000, 86_400_000));
+	const refreshTimer =
+		Number.isFinite(autoRefreshMs) && autoRefreshMs > 0
+			? setInterval(() => {
+					void registry
+						.refresh()
+						.then(() => {
+							bootStatus.degraded = false;
+						})
+						.catch(() => {});
+				}, autoRefreshMs).unref()
+			: null;
 
 	// Graceful shutdown: stop accepting new connections, abort in-flight
-	// upstream fetches (so SSE streams drain / bill correctly), then exit.
-	// A hard timeout guards against a hung keep-alive stalling close().
+	// upstream fetches, drain ledger writes, then exit.
 	const shutdown = (signal: string): void => {
 		console.log(`\n${signal} received — draining in-flight requests and shutting down.`);
+		if (refreshTimer) clearInterval(refreshTimer);
 		shutdownController.abort();
-		server.close(() => process.exit(0));
-		setTimeout(() => process.exit(0), 5_000).unref();
+		const drainAndExit = (): void => {
+			void drainPendingLedgerWrites()
+				.catch(() => {})
+				.finally(() => process.exit(0));
+		};
+		server.close(drainAndExit);
+		setTimeout(drainAndExit, 5_000).unref();
 	};
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
 	process.on("SIGINT", () => shutdown("SIGINT"));
@@ -813,5 +893,8 @@ export async function startServer(port = 3000, host?: string): Promise<void> {
 
 if (isMainModule(import.meta.url)) {
 	const port = parseInt(process.env.PORT || "3000", 10);
-	startServer(port, process.env.KOSHA_HOST);
+	startServer(port, process.env.KOSHA_HOST).catch((err: unknown) => {
+		console.error(`kosha: ${err instanceof Error ? err.message : String(err)}`);
+		process.exit(1);
+	});
 }

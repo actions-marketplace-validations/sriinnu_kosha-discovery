@@ -14,6 +14,7 @@
  */
 
 import { cmdDoctor } from "./cli-cmd-doctor.js";
+import { cmdNewest } from "./cli-cmd-newest.js";
 import { cmdRegistry } from "./cli-cmd-registry.js";
 import { cmdSpend } from "./cli-cmd-spend.js";
 import {
@@ -25,6 +26,7 @@ import {
 	cmdLatest,
 	cmdList,
 	cmdModel,
+	cmdOffpeak,
 	cmdProviders,
 	cmdRanked,
 	cmdRefresh,
@@ -38,6 +40,8 @@ import {
 	showVersion,
 } from "./cli-commands.js";
 import { c, DIM, RED } from "./cli-format.js";
+import { cmdNudge, maybePrintSupportNudge } from "./cli-nudge.js";
+import { isMainModule } from "./entry.js";
 import { ModelRegistry } from "./registry.js";
 
 // ---------------------------------------------------------------------------
@@ -67,19 +71,90 @@ interface ParsedArgs {
  * @param argv  The argument array, typically `process.argv.slice(2)`.
  * @returns     A {@link ParsedArgs} object.
  */
-function parseArgs(argv: string[]): ParsedArgs {
+const BOOLEAN_FLAGS = new Set([
+	"help",
+	"version",
+	"json",
+	"pricing",
+	"refresh",
+	"force",
+	"all",
+	"local",
+	"remote",
+	"free",
+	"authenticated",
+	"verbose",
+	"quiet",
+	"no-color",
+	"watch",
+	"strict",
+	"yes",
+	"dry-run",
+	"cached",
+	"live",
+	"all-providers",
+	"include-deprecated",
+	"include-retired",
+	"show-all",
+	"summary",
+	"breakdown",
+	"by-model",
+	"by-provider",
+	"by-tenant",
+	"compact",
+	"pretty",
+	"raw",
+	"open",
+	"unpriced",
+	"active",
+	"mine",
+	"include-unpriced",
+	"ci",
+	"fail-on-warning",
+	"verify-trust",
+	"deprecated",
+	"retired",
+	"check",
+	"no-cache",
+	"no-proxy",
+	"allow-unauthenticated",
+]);
+
+export function parseArgs(argv: string[]): ParsedArgs {
 	const positional: string[] = [];
 	const flags: Record<string, string | boolean> = {};
 
 	let i = 0;
+	let stopFlags = false;
 	while (i < argv.length) {
 		const arg = argv[i];
-		if (arg.startsWith("--")) {
-			const key = arg.slice(2);
+		if (!stopFlags && arg === "--") {
+			stopFlags = true;
+			i += 1;
+			continue;
+		}
+		if (!stopFlags && (arg === "-h" || arg === "-?")) {
+			flags.help = true;
+			i += 1;
+			continue;
+		}
+		if (!stopFlags && (arg === "-v" || arg === "-V")) {
+			flags.version = true;
+			i += 1;
+			continue;
+		}
+		if (!stopFlags && arg.startsWith("--")) {
+			const body = arg.slice(2);
+			const eqIdx = body.indexOf("=");
+			if (eqIdx > 0) {
+				flags[body.slice(0, eqIdx)] = body.slice(eqIdx + 1);
+				i += 1;
+				continue;
+			}
+			const key = body;
 			const next = argv[i + 1];
-			// If the next token exists and is not itself a flag, treat it as
-			// the value for this flag; otherwise mark the flag as boolean true.
-			if (next && !next.startsWith("--")) {
+			// Boolean flags must never swallow a following subcommand or positional argument.
+			if (!BOOLEAN_FLAGS.has(key) && next && !next.startsWith("-")) {
 				flags[key] = next;
 				i += 2;
 			} else {
@@ -126,6 +201,20 @@ async function main(): Promise<void> {
 		return;
 	}
 
+	if (command === "opencode") {
+		const { listOpenCodeModels } = await import("./opencode-cli.js");
+		const rows = await listOpenCodeModels();
+		console.log(flags.json ? JSON.stringify(rows, null, 2) : rows.map(row => `${row.providerId}/${row.modelId}`).join("\n"));
+		return;
+	}
+
+	// MCP stdio server does not need the registry pre-loaded or any stdout banner
+	if (command === "mcp" || command === "kosha-mcp") {
+		const { runStdioServer } = await import("./mcp-server.js");
+		runStdioServer();
+		return;
+	}
+
 	// The serve command does not need the registry pre-loaded
 	if (command === "serve") {
 		await cmdServe(flags);
@@ -133,7 +222,14 @@ async function main(): Promise<void> {
 	}
 
 	// All remaining commands operate on a shared registry instance
-	const registry = new ModelRegistry(await ModelRegistry.loadConfigFile());
+	const config = await ModelRegistry.loadConfigFile();
+
+	if (command === "nudge") {
+		cmdNudge(positional[1], flags, { configNudge: config.nudge });
+		return;
+	}
+
+	const registry = new ModelRegistry(config);
 
 	switch (command) {
 		case "enrich":
@@ -146,6 +242,11 @@ async function main(): Promise<void> {
 
 		case "latest":
 			await cmdLatest(registry, flags);
+			break;
+
+		case "newest":
+		case "new":
+			await cmdNewest(registry, flags);
 			break;
 
 		case "list":
@@ -177,6 +278,10 @@ async function main(): Promise<void> {
 
 		case "ranked":
 			await cmdRanked(registry, flags);
+			break;
+
+		case "offpeak":
+			await cmdOffpeak(registry, flags);
 			break;
 
 		case "model":
@@ -213,7 +318,7 @@ async function main(): Promise<void> {
 			break;
 
 		case "registry":
-			await cmdRegistry(registry, positional[1], flags);
+			await cmdRegistry(registry, positional[1], flags, positional[2]);
 			break;
 
 		default:
@@ -221,10 +326,18 @@ async function main(): Promise<void> {
 			console.error(c(DIM, 'Run "kosha --help" for usage information.'));
 			process.exit(1);
 	}
+
+	maybePrintSupportNudge({
+		command,
+		flags,
+		configNudge: config.nudge,
+	});
 }
 
-// Kick off and handle unhandled rejections with a clean error message
-main().catch((err) => {
-	console.error(c(RED, `Error: ${err.message}`));
-	process.exit(1);
-});
+// Kick off and handle unhandled rejections with a clean error message when invoked directly
+if (isMainModule(import.meta.url)) {
+	main().catch((err) => {
+		console.error(c(RED, `Error: ${err.message}`));
+		process.exit(1);
+	});
+}

@@ -8,7 +8,7 @@
 
 import type { PriceEvidence } from "./discovery/price-evidence.js";
 import type { ProviderDescriptor } from "./provider-catalog.js";
-import type { ModelCard, ModelPricing, StructuredOutputMode, ToolDialect } from "./types.js";
+import type { ModelCard, ModelPricing, PlanDiscountSchedule, StructuredOutputMode, ToolDialect } from "./types.js";
 
 /** Stable schema version exposed to Chitragupta and other daemon consumers. */
 export const DISCOVERY_SCHEMA_VERSION = 1;
@@ -19,7 +19,10 @@ export type TrustedCapability =
 	| "function_calling"
 	| "embeddings"
 	| "vision"
+	| "audio"
+	| "image_generation"
 	| "video_generation"
+	| "moderation"
 	| "rerank"
 	| "judgment"
 	| "structured_output"
@@ -119,11 +122,20 @@ export interface DiscoveryModelV1 {
 	releaseDate: string | null;
 	/**
 	 * Number of consecutive discovery passes in which this model was absent
-	 * from the fresh fetch. Reset to 0 when the model reappears. Once it
-	 * exceeds the lifecycle TTL (see `registry-runtime.ts`) the model is
-	 * dropped from the merged manifest entirely. Absent in fresh entries.
+	 * from the fresh fetch. Reset to 0 when the model reappears. Informational:
+	 * the lifecycle TTL runs on `lastSeenAt`.
 	 */
 	missingRunCount?: number;
+	/**
+	 * When discovery last saw this model (epoch ms). A model unseen for longer
+	 * than the lifecycle TTL (see `registry-runtime.ts`) is dropped from the
+	 * merged manifest. Optional: manifests written before 1.15 lack it.
+	 */
+	lastSeenAt?: number;
+	/** When kosha first saw this model (epoch ms); only for models that arrived after an earlier manifest. */
+	firstSeenAt?: number;
+	/** Optional time-based quota/credit discount schedule for subscription plan models. */
+	planSchedule?: PlanDiscountSchedule;
 }
 
 /** Normalized provider health exposed by the v1 discovery snapshot. */
@@ -143,6 +155,8 @@ export interface DiscoveryHealthRecord {
 /** Full v1 discovery snapshot. */
 export interface DiscoverySnapshotV1 {
 	schemaVersion: number;
+	/** Disk manifest identity. Older manifests default to community. */
+	catalogKey?: string;
 	discoveredAt: number | null;
 	cursor: string;
 	providers: DiscoveryProviderV1[];
@@ -181,6 +195,8 @@ export interface DiscoveryCheapestCandidateV1 {
 	score: number | null;
 	priceMetric: string;
 	capabilities: TrustedCapability[];
+	/** Whether this machine can call the route now (additive in schema v1, kosha 1.16). */
+	callable?: boolean;
 }
 
 /** Cheapest-candidate response for a normalized query. */
@@ -306,7 +322,19 @@ export function trustedCapabilitiesForModel(model: ModelCard, descriptor: Provid
 		caps.add("embeddings");
 	if (rawCaps.includes("function_calling")) caps.add("function_calling");
 	if (rawCaps.includes("vision")) caps.add("vision");
+	if (
+		model.mode === "audio" ||
+		rawCaps.includes("audio") ||
+		rawCaps.includes("audio_input") ||
+		rawCaps.includes("audio_output") ||
+		rawCaps.includes("speech_to_text") ||
+		rawCaps.includes("text_to_speech")
+	) {
+		caps.add("audio");
+	}
+	if (model.mode === "image" || rawCaps.includes("image_generation")) caps.add("image_generation");
 	if (model.mode === "video" || rawCaps.includes("video_generation")) caps.add("video_generation");
+	if (model.mode === "moderation" || rawCaps.includes("moderation")) caps.add("moderation");
 	if (rawCaps.includes("rerank") || lowerId.includes("rerank")) caps.add("rerank");
 	// System One / judgment models answer with typed values, not generated text,
 	// so they never get `chat` or `streaming` — `judgment` is the routable tag.
@@ -319,11 +347,14 @@ export function trustedCapabilitiesForModel(model: ModelCard, descriptor: Provid
 	// Chat-capable providers almost universally expose streaming, so I surface it
 	// when the model is chat-oriented or the local runtime explicitly advertises it.
 	if (model.localRuntime?.supportsStreaming === true || model.mode === "chat") caps.add("streaming");
-	if (model.localRuntime?.supportsStructuredOutput === true) caps.add("structured_output");
+	if (rawCaps.includes("structured_output") || model.localRuntime?.supportsStructuredOutput === true) {
+		caps.add("structured_output");
+	}
 	if ((model.contextWindow ?? 0) >= 100_000) caps.add("long_context");
 	if (rawCaps.includes("code") || CODE_PATTERNS.some((pattern) => lowerId.includes(pattern)))
 		caps.add("code_generation");
-	if (rawCaps.includes("nlu") || REASONING_PATTERNS.some((pattern) => lowerId.includes(pattern))) caps.add("reasoning");
+	if (rawCaps.includes("reasoning") || REASONING_PATTERNS.some((pattern) => lowerId.includes(pattern)))
+		caps.add("reasoning");
 	if (LOW_LATENCY_PROVIDER_IDS.has(descriptor.canonicalProviderId) || descriptor.isLocal) caps.add("low_latency");
 	if (descriptor.isLocal || isCheapPricing(model.pricing)) caps.add("cheap_inference");
 	// Free tier is a strict subset of cheap — set both so consumers filtering on
@@ -375,7 +406,8 @@ function isFreeTierPricing(model: ModelCard): boolean {
 	return pricing.inputPerMillion === 0 && pricing.outputPerMillion === 0;
 }
 
-function hasUnitPricing(pricing: ModelPricing): boolean {
+/** True when a pricing object defines any non-token or unit rate. */
+export function hasUnitPricing(pricing: Partial<ModelPricing>): boolean {
 	return (
 		pricing.imageOutputPerImage !== undefined ||
 		pricing.imageInputPerImage !== undefined ||

@@ -14,7 +14,7 @@ COMMANDS
     --capability <cap>            Filter by capability (vision, function_calling, etc.)
   search <query>                Search models by name/ID (fuzzy match)
     --origin <name>               Restrict search to a specific origin provider
-  model <id|alias>              Show detailed info for one model
+  model <id|alias>              Show detailed info for one model (incl. Plan Discount lines)
   roles                         Show provider -> model -> roles matrix
     --role <role>                 Filter by task role (e.g. embeddings, image, tool_use)
     --provider <name>             Filter by serving-layer provider
@@ -38,14 +38,26 @@ COMMANDS
     --output-weight <n>           Weight for blended metric output price
     --include-unpriced            Include unpriced models after ranked matches
     --min-context <k>             Only models with at least k thousand tokens of context
+    --mine                        Only routes you can call
   ranked                        Routes in the order kosha:<strategy> tries them
     --strategy <name>             cheapest | fastest | reliable | balanced (default cheapest)
     --min-context <k>             Only models with at least k thousand tokens of context
+    --mine                        Only routes you can call
+  offpeak                       Active and upcoming off-peak discounts (plan & PAYG)
+    --provider <name>             Filter by serving-layer provider
+    --active                      Only models currently in an off-peak discount window
+    --mine                        Only routes you can call
   routes <id|alias>             Show all provider routes for a model
   providers                     List all providers and their status
   resolve <alias>               Resolve an alias to canonical model ID
   latest                        Force-fetch latest model/provider details (bypass cache)
     --provider <name>             Scope latest fetch to one provider
+  newest (new)                  The newest models, newest first (maker's route)
+    --days <n>                    Window in days (default 30)
+    --limit <n>                   Maximum rows (default 25)
+    --provider <name>             Only this serving provider
+    --mode <mode>                 Only this mode (chat, embedding, image…)
+    --all                         Every route, not just the maker's
   refresh (update)              Force re-discover all providers (bypass cache)
     --provider <name>             Refresh only one provider
   doctor (health)               Deprecation warnings + provider health, no network
@@ -58,6 +70,7 @@ COMMANDS
   registry export               Write the catalog in snapshot format (for local mode)
     --output <file>               Write to a file instead of stdout
     --provider <name>             Export only one provider
+  registry accept <prov>/<model>  Accept a price quarantine is holding, once checked
   serve [--port 3000]           Start HTTP API server (binds 127.0.0.1)
     --host <address>              Bind address; set KOSHA_PROXY_TOKEN before exposing
 
@@ -169,6 +182,38 @@ Source: api + litellm
 Discovered: 2026-02-26T10:30:00Z
 ```
 
+### `kosha model claude-haiku-5-5`
+
+A model with cited prices also shows its cache tiers, the rates above its long-prompt line, any dated price change, and the page the price came from:
+
+```
+Pricing: $0.10 / $0.50 per million tokens (in/out)
+Cache Pricing: $0.01 read, write 5m $0.125 / 1h $0.20 per million tokens
+Long Prompts: over 100K prompt tokens: $0.50 / $2.50 in/out, $0.05 read, write 5m $0.625 / 1h $1.00 (whole request)
+Price Source: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-11-17)
+Batch Pricing: $0.05 in / $0.25 out per million tokens (50% off)
+Released: 2026-10-07
+```
+
+`Price Change:` appears when a cited price changes on a date, for example Gemini 4 Carbon doubling on 2026-12-01. A bare id resolves to the maker's own route, so `kosha model grok-4.7` is xAI, not a reseller, and `provider/alias` (for example `anthropic/opus`) resolves within that provider. `kosha model` also prints `Unit Pricing:`, `Price Provenance:`, `Status:`/`Sunset:`, and `Cache Behavior:` when present. Long and short flags support `--flag=value`, `--flag value`, `-h`, `-v`, and `--`.
+
+### `kosha newest --days 10 --limit 6`
+
+```
+Released     Model                              Provider     Context    $/M in  $/M out  Cache rd
+──────────── ────────────────────────────────── ──────────── ──────── ──────── ──────── ─────────
+2026-11-17   gpt-6.2-astra                      openai       1.1M        $8.00   $40.00     $0.40
+2026-11-17   gpt-6.2-sol                        openai       1.1M        $2.00   $10.00     $0.10
+2026-11-16   omni-moderation-csam-latest        openai       32.8K        free     free         —
+2026-11-16*  qwen4-max                          alibaba      991.8K      $1.50    $4.50    $0.075
+2026-11-16   tencent/hy4-flash                  novita       1M          $0.07   $0.281    $0.003
+2026-11-12   gemini-4-hydrogen                  google       1.0M        $1.50    $7.50    $0.075
+─────────────────────────────────────────────────────────────────────────────────────────────────
+6 models in the last 10 days. * dated by another route   ~ first seen by kosha
+```
+
+One row per model, on the maker's own route. When that route has no release date, the date comes from another route that has one (`*`), then from the provider's changelog, then from the day kosha first saw the model (`~`, the manifest's `firstSeenAt`). `--all` lists every route; `--json` adds `dateSource` and `alsoOn`.
+
 ### `kosha providers`
 
 ```
@@ -202,11 +247,27 @@ google       text-embedding-004                      embedding  embedding
 ### `kosha cheapest --role image --limit 2`
 
 ```
-Provider     Model                                   Mode       Metric      Score    $/M in  $/M out
-──────────── ─────────────────────────────────────── ────────── ──────── ────────── ──────── ────────
-openrouter   openai/dall-e-3                         image      blended     $8.00    $8.00    $0.00
-openrouter   black-forest-labs/flux-1-schnell        image      blended    $10.00   $10.00    $0.00
+Provider     Model                                   Key        Mode       Metric      Score    $/M in  $/M out
+──────────── ─────────────────────────────────────── ────────── ────────── ──────── ────────── ──────── ────────
+openrouter   openai/dall-e-3                         ✓ key      image      blended     $8.00    $8.00    $0.00
+together     black-forest-labs/flux-1-schnell        needs key  image      blended    $10.00   $10.00    $0.00
+
+1/2 listed routes are callable with your keys; --mine shows only those.
 ```
+
+`cheapest` and `ranked` list every route. The Key column says whether you can call it:
+
+| Key | Meaning |
+|---|---|
+| `✓ key` | A key the provider's live list accepted |
+| `✓ unchecked` | A key that was never tested against a live list (a seed-only provider, or a list served from the catalog) |
+| `✓ no key` | The provider needs no key (a local runtime that answered) |
+| `needs key` | No key found |
+| `refused` | The provider refused the key on the last discovery |
+| `oauth only` | Only a Claude subscription token, which can't make API calls |
+| `down` | The provider didn't answer on the last discovery |
+
+`--mine` shows only the routes you can call; the proxy tries those first. With `--json`, every match carries `callable`, `credentialSource`, `keyVerified` and `uncallableReason`.
 
 ### `kosha capabilities`
 
@@ -256,4 +317,14 @@ Provider health
   …
 ```
 
-`--model` scopes the check to those IDs or aliases; every provider route for each is checked, and a model no provider lists any more is reported as `missing`. With `--ci` the exit code is 2 when the gate trips: a missing model, a finding on the model's direct route, or a model whose every route is going away. A reseller retiring one regional copy, like the Bedrock row above, is reported but does not fail the run while the model's own provider still serves it. `--deprecation-window <days>` (default 30) sets how far ahead a sunset counts. Without `--model`, `doctor` reports the whole registry, which is for reading, not for gating.
+`--model` scopes the check to those IDs or aliases; every provider route for each is checked, and a model no provider lists any more is reported as `missing`. With `--ci` the exit code is 2 when the gate trips: a missing model, a finding on the model's direct route, or a model whose every route is going away. A reseller retiring one regional copy, like the Bedrock row above, is reported but does not fail the run while the model's own provider still serves it. `--deprecation-window <days>` (default 30) sets how far ahead a sunset counts. Without `--model`, `doctor` reports the whole registry, which is for reading, not for gating, including recent `Pricing anomalies` from `<manifestDir>/anomalies.json` (also included in `--json` as `anomalies`).
+
+### `kosha nudge [off|on|status]`
+
+Controls the polite, opt-out support reminder printed to `stderr` at most once every 30 days after 5 interactive TTY runs. It never prints in CI, pipes, `--json`, `--quiet`, `--raw`, `--ci`, or `serve`.
+
+- `kosha nudge off` — permanently disables the reminder (`~/.kosha/nudge.json`)
+- `kosha nudge on` — re-enables the reminder
+- `kosha nudge status [--json]` — reports whether it is active and why it may be suppressed
+
+You can also disable it via `KOSHA_NO_NUDGE=1`, `DO_NOT_TRACK=1`, or `"nudge": false` in `~/.kosharc.json`.

@@ -1,5 +1,7 @@
 # HTTP API Reference
 
+Machine-readable specification: [openapi.yaml](openapi.yaml) (OpenAPI 3.1.0).
+
 Start the server:
 
 ```bash
@@ -38,6 +40,10 @@ curl http://localhost:3000/api/models?provider=anthropic&mode=chat
 }
 ```
 
+For long prompts, an entry in `pricing.bands` can include a flat
+`cacheWritePerMillion` rate. Lifetime-specific `cacheWrites` take precedence.
+Without either, kosha scales the base write rate by the input price ratio.
+
 ### `GET /api/models/cheapest`
 
 Rank the cheapest eligible models for a role/capability.
@@ -56,6 +62,9 @@ Useful for assistant routers asking: _"For embeddings, what is cheapest right no
 | `outputWeight`   | number | Output weight for `blended` scoring |
 | `includeUnpriced`| bool   | Include unpriced models after ranked matches |
 | `minContext`     | number | Only models with at least this many tokens of context, applied before `limit` |
+| `callable`       | bool   | Only routes you can call now (a key the provider accepted, or no key needed and it answered), applied before `limit` |
+
+Every match carries `callable`, `credentialSource`, `keyVerified` and, when it can't be called, `uncallableReason`. Without `callable=true`, `cheapest` is the market's cheapest route, which may need a key you don't have.
 
 ```bash
 curl "http://localhost:3000/api/models/cheapest?role=embeddings&limit=3"
@@ -273,10 +282,18 @@ Query: `?provider=<id>` scopes the summary to one serving-layer provider.
 
 ### `GET /api/discovery-errors`
 
-Errors captured during the most recent discovery pass, one row per failing provider.
+Errors captured during the most recent discovery pass, one row per failing provider (redacted).
 
 ```json
 { "errors": [{ "providerId": "groq", "providerName": "Groq", "error": "…", "timestamp": 1784284454132 }], "count": 1, "hasErrors": true }
+```
+
+### `GET /api/pricing-anomalies`
+
+Recorded >25% unexpected rate shifts from manifest merges (`anomalies.json`).
+
+```json
+{ "anomalies": [{ "ts": 1784284454132, "key": "openai:gpt-4o", "field": "input", "side": "origin", "previous": 5, "current": 2.5, "deltaPct": -0.5, "promo": false }], "count": 1 }
 ```
 
 ### `GET /metrics`
@@ -301,16 +318,27 @@ Accepts a standard OpenAI chat-completions body. `model` is one of:
 |------|---------|---------|
 | canonical ID or alias | `claude-sonnet-5`, `sonnet`, `gpt-4o-mini` | resolve, pick the best credentialed route, forward |
 | `kosha:<strategy>` | `kosha:cheapest`, `kosha:fastest`, `kosha:reliable`, `kosha:balanced` | pick a route by strategy |
-| `kosha:<strategy>[filters]` | `kosha:cheapest[tool_use,128k,provider:groq]` | strategy plus capability / min-context / provider filters |
+| `kosha:<strategy>[filters]` | `kosha:cheapest[vision,tool_use,128k,provider:groq]` | strategy plus multi-capability / min-context / provider filters |
+| `kosha:plan` | `kosha:plan` | subscription-plan route ranked by deepest active off-peak discount, then context window |
+| `kosha:plan[filters]` | `kosha:plan[offpeak,reasoning]` | plan route filtered by `offpeak`/`off-peak`, capability tags, `<N>k`, and `provider:<id>` |
+
+### `POST /proxy/v1/embeddings`
+
+OpenAI-compatible embeddings proxy (`model`, `input`, …). Resolves forwardable embedding routes, enforces spend budgets, fails over across candidates on `5xx`/`429`/auth errors, and reconciles ledger cost from returned `usage`.
+
+### `POST /proxy/v1/messages`
+
+Native Anthropic Messages proxy (`ANTHROPIC_BASE_URL=http://127.0.0.1:3000/proxy`). Selects native Anthropic-wire routes (including `kosha:<strategy>` selectors), validates hosts via the SSRF allowlist, enforces budgets and failover, and reconciles both JSON and SSE stream usage to the ledger.
 
 Behaviour:
 
-- **Failover.** Up to three ranked candidates are tried; a 5xx or network error rolls to the next, a 4xx is returned as-is. `x-kosha-attempt-chain` lists `provider:status` for every attempt.
+- **Failover.** Up to three ranked candidates are tried; a 5xx or network error rolls to the next, a 4xx is returned as-is. One exception: a subscription plan that answers `401`/`403` to a key borrowed from a shared env var rolls over to the next route, since that key may be a pay-as-you-go one. `x-kosha-attempt-chain` lists `provider:status` for every attempt.
+- **Credentials.** The proxy uses the same sources as discovery, `providers.<id>.apiKey` in config included. A key from an env var several providers read (a vendor's regions and plans) is only sent to providers that accepted it at discovery (`provider:unverified-shared-key` in the chain otherwise), so failover never carries a key or a prompt to a region that never took it. A Claude subscription OAuth token is never forwarded.
 - **Anthropic bridging.** Anthropic routes are translated to and from `/v1/messages` — streaming, tools / tool calls, `image_url` parts, `response_format` (json_schema on Claude 4.5+), and `reasoning_effort` are all carried. Sampling parameters are dropped on Claude generations that reject them; any lossy mapping is reported in `x-kosha-wire-notes`. Audio / file parts and non-function tools fall over to a native OpenAI-compatible route (OpenRouter, Vercel, …) when one is credentialed, otherwise `422`.
 - **Budget gate.** With `KOSHA_MONTHLY_BUDGET_USD` set, requests over budget return `429` with `x-kosha-budget-remaining-usd` / `x-kosha-budget-usd`. A request whose own estimate would cross the cap is refused too (`429`, "this request would exceed the monthly budget"), unless a cheaper route still fits. Requests in flight hold their estimate against the cap until their ledger row lands, so concurrent requests can't all pass against the same spend; two proxy processes sharing one ledger don't see each other's in-flight requests. An unreadable ledger fails closed with `503`, and so does one that can't be written: the proxy keeps the row that failed and returns `503` to budgeted requests until that row is written.
 - **Ledger location.** `~/.kosha/ledger-YYYY-MM.jsonl` by default; `KOSHA_LEDGER_PATH` moves it (tests, live checks, a second instance).
 - **Unpriced and $0 routes under a budget.** With a budget set, the proxy only forwards remote models it can charge to the ledger. A model with no price, or a remote $0/$0 token price, is skipped; if nothing else is left it returns `422`. Local runtimes and OpenRouter `:free` ids stay allowed. Every ranking (the proxy's selectors, `/api/models/cheapest`, the CLI and the MCP tools) treats a remote $0 as an unknown price: it ranks after every priced route, whatever the strategy, and carries `priceUnverified: true`. What counts is the score for the query: a per-image or per-second rate that scores above $0 for an image or video query is a real price, while a chat query on a $0-token card is unverified whatever other rates the card lists. Under a budget the proxy, which costs chat by tokens, refuses $0-token routes. Filters such as `kosha:cheapest[400k]` apply before the ranking is cut to its limit.
-- **Tenant bucketing.** `x-kosha-tenant: <name>` (or the legacy `Authorization: Bearer kosha-tenant-<name>` when no operator token is set) tags ledger rows for `kosha spend --tenant` and the optional `KOSHA_TENANT_BUDGET_USD` cap. The global `KOSHA_MONTHLY_BUDGET_USD` cap is always enforced against total spend. The tag is a label, not authentication.
+- **Tenant bucketing.** `x-kosha-tenant: <name>` (or the legacy `Authorization: Bearer kosha-tenant-<name>` when no operator token is set) tags ledger rows for `kosha spend --tenant` and the optional `KOSHA_TENANT_BUDGET_USD` cap; while that cap is set, untagged requests are billed to an `untagged` tenant. Budget values must be plain dollar amounts; `0` means nothing paid, and an unreadable value returns `503`. The global `KOSHA_MONTHLY_BUDGET_USD` cap is always enforced against total spend. The tag is a label, not authentication.
 
 Response headers:
 

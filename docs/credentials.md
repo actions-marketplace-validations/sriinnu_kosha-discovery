@@ -82,6 +82,22 @@ gcloud auth application-default login
 gcloud auth print-access-token
 ```
 
+## OpenCode Zen and Go
+
+For [Zen](https://opencode.ai/docs/console/models/), set `OPENCODE_API_KEY` in your environment. For [Go](https://opencode.ai/docs/console/go/), set `OPENCODE_GO_API_KEY` separately. If your key covers both, explicitly configure both variables. A Zen key alone does not enable Go.
+
+```sh
+kosha discover --provider opencode --force --json
+kosha discover --provider opencode-go --force --json
+kosha opencode --json
+```
+
+With a key configured, Kosha reads the public model list without sending credentials. A listing cannot verify a key or subscription. Without a key, Zen uses the configured catalog and Go stays out of the active registry. Zen prices come from catalog enrichment and can be missing. Go cards carry `subscription_plan` and no token price.
+
+Live discovery includes chat and embedding models. The proxy only forwards chat models advertising Chat Completions at the fixed OpenCode endpoint. Responses, Messages and other protocols remain visible for discovery with no proxy route. When a key is required for inference, Kosha sends only the selected provider's key.
+
+The separate `kosha opencode` command runs `opencode models` from PATH in the current directory. Run it in a trusted workspace. The library equivalent is `await listOpenCodeModels()`. Both return deduplicated provider/model pairs, preserving nested IDs. Kosha does not import CLI credentials, register custom URLs, or count these rows as callable routes. Normal discovery never starts OpenCode.
+
 ## OpenRouter
 
 ```bash
@@ -243,11 +259,12 @@ pass them programmatically.
 Provider entries merge field by field across layers, so a project that turns
 a provider off doesn't drop the key `~/.kosharc.json` gave it.
 
-## New providers (Unreleased)
+## New providers (1.17.0+)
 
 | Provider | Env vars (first match wins) | Notes |
 |---|---|---|
 | `xai` | `XAI_API_KEY`, `GROK_API_KEY` | Direct Grok access at `api.x.ai/v1`. |
+| `kunavo` | `KUNAVO_API_KEY` | Use an [inference key](https://kunavo.com/docs/quickstart) for live discovery. Chat models only. Without a key, discovery uses models.dev. |
 | `typesafe` | `TYPESAFE_API_KEY`, `JEV_API_KEY` | The SDK reads `TYPESAFE_API_KEY`; the key is often stored under the model's name, so both work. |
 | `thinkingmachines` | `TINKER_API_KEY`, `THINKINGMACHINES_API_KEY` | Discovery is catalog-only — Tinker publishes no model-list endpoint. |
 | `alibaba` | `DASHSCOPE_API_KEY`, `ALIBABA_API_KEY`, `QWEN_API_KEY` | International host (`dashscope-intl`). |

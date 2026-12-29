@@ -72,6 +72,15 @@ The scanner is applied at 5 chokepoints covering all external data:
 4. **`bedrock.ts`** -- AWS CLI model list output
 5. **`cache.ts`** -- cached data from disk (poisoned files are logged and auto-invalidated)
 
+### Outbound Credential Error Redaction
+
+Static prefix patterns cannot catch opaque provider keys that lack a recognizable prefix. `BaseDiscoverer.fetchJSON` therefore extracts outbound credential values per request via `extractRequestSecrets(url, headers)` before making a fetch:
+
+- **Auth headers** matching `authorization`, `api[-_]?key`, `auth`, `token`, `secret`, `password`, or `credential` (delimited segments), including both the raw value and the token stripped of `Bearer`/`Basic`/`Token`/`ApiKey`/`Digest` prefixes.
+- **URL query parameters** named `key`, `api_key`/`api-key`, `token`, `access_token`/`access-token`, `auth`, `secret`, or `password`, in both decoded and `encodeURIComponent`-encoded forms.
+
+Values shorter than 6 characters are skipped, and matches are deduplicated longest-first. On HTTP errors, `sanitizeErrorBody()` runs both `redactSecrets()` and literal replacement of extracted request secrets **before** truncating to 200 characters, so a credential straddling the truncation boundary cannot partially leak. Caught network and transport error messages are sanitized the same way while preserving errno `.code` (including non-retryable `ENOTFOUND` failures).
+
 ## Server Exposure Defaults
 
 `kosha serve` fronts an OpenAI-compatible proxy that forwards requests using **your**
@@ -89,15 +98,14 @@ the token as `Authorization: Bearer <token>` or in an `x-kosha-token` header. Co
 is constant-time. Read-only catalog routes (`/api/models`, `/health`, ...) stay open;
 `/metrics` has its own `KOSHA_METRICS_TOKEN`.
 
-Binding a non-loopback address with no token set prints a warning at startup but does
-not refuse to start -- some deployments terminate auth at a reverse proxy.
+Binding a non-loopback address without `KOSHA_PROXY_TOKEN` fails closed at startup unless `KOSHA_ALLOW_UNAUTHENTICATED=1` is set explicitly (for deployments terminating auth at a reverse proxy).
 
 Loopback is not a boundary against the browser: any web page can send requests to
 `127.0.0.1`, and a DNS-rebinding page can read the replies. So every route refuses a
 `Host` header that is not loopback or in `KOSHA_ALLOWED_HOSTS` (rebinding), an `Origin`
 that does not match `Host`, and `Sec-Fetch-Site: cross-site` (cross-site requests).
-Non-browser clients send no `Origin` and are unaffected. A server bound to a network
-interface skips the `Host` check unless `KOSHA_ALLOWED_HOSTS` is set; the `Origin` check
+Non-browser clients send no `Origin` and are unaffected. `Host` checks stay active even on
+non-loopback binds unless `KOSHA_ALLOWED_HOSTS=*` is explicitly set; the `Origin` check
 always applies. Bodies are capped at 32 MiB on `/proxy/*` and 64 KiB on `/api/refresh`.
 
 Tenant bucketing (per-tenant ledger rows and budgets) uses the `x-kosha-tenant: <name>`

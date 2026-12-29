@@ -7,19 +7,14 @@
  * @module
  */
 
-import type { Enricher, ModelCard, ModelMode, ModelPricing, ModelStatus } from "../types.js";
-import { applyFreeTierFlag } from "../discovery/free-tier.js";
-import { normalizeModelId } from "../normalize.js";
+import { applyFreeTierFlag, isPlanBilled } from "../discovery/free-tier.js";
+import { extractLiteLLMPricing } from "../discovery/litellm-seed.js";
 import { inferParallelToolCalls, inferStructuredOutputModes, inferToolDialect } from "../model-features.js";
+import { normalizeModelId } from "../normalize.js";
+import { normalizeProviderId } from "../provider-catalog.js";
 import { inferTokenizerFamily } from "../tokenizer-family.js";
+import type { Enricher, ModelCard, ModelMode, ModelPricing, ModelStatus } from "../types.js";
 import { type LiteLLMModelEntry, loadLiteLLMCatalog } from "./litellm-catalog.js";
-
-/**
- * Multiplier to convert litellm's per-token costs into our standard
- * per-million-token pricing.  litellm stores costs as cost-per-single-token,
- * so we multiply by 1 000 000 to get the per-million figure.
- */
-const PER_MILLION = 1_000_000;
 
 /**
  * Enriches ModelCard data with pricing, context-window sizes, and capability
@@ -43,73 +38,83 @@ export class LiteLLMEnricher implements Enricher {
 	 * - Returns new ModelCard objects (immutable pattern).
 	 * - Models not found in litellm are returned unchanged.
 	 */
-	async enrich(models: ModelCard[]): Promise<ModelCard[]> {
+	async enrich(models: ModelCard[], options?: { refreshExisting?: boolean }): Promise<ModelCard[]> {
 		await this.load();
-		return models.map((model) => applyFreeTierFlag(this.enrichOne(model)));
+		return models.map((model) => applyFreeTierFlag(this.enrichOne(model, options)));
 	}
 
 	// ---------------------------------------------------------------------------
 	// Private
 	// ---------------------------------------------------------------------------
 
-	private enrichOne(model: ModelCard): ModelCard {
+	private enrichOne(model: ModelCard, options?: { refreshExisting?: boolean }): ModelCard {
 		const entry = this.lookupModel(model);
-		if (!entry) return { ...model };
+		const originNorm = model.originProvider
+			? (normalizeProviderId(model.originProvider) ?? model.originProvider)
+			: undefined;
+		const servingNorm = normalizeProviderId(model.provider) ?? model.provider;
+		const isProxyRoute = Boolean(originNorm && originNorm !== servingNorm);
+		const pricingEntry = isProxyRoute ? this.lookupServingModel(model) : entry;
+		if (!entry && !pricingEntry) return { ...model };
 
 		const enriched: ModelCard = { ...model };
 
-		// Pricing — fill in base pricing when missing, AND top up cache rates
-		// even when base pricing already exists. The discoverer (e.g. OpenRouter)
-		// often provides input/output rates but skips cache_read/cache_write,
-		// while litellm has them — so I merge per-field rather than all-or-nothing.
-		const entryPricing = this.extractPricing(entry);
-		if (entryPricing) {
+		// Pricing — fill in base pricing when missing, refresh aggregator rates on
+		// explicit `kosha enrich`, and top up secondary cache/media rates without
+		// copying an origin maker's price onto a reseller/proxy route.
+		const entryPricing = pricingEntry ? this.extractPricing(pricingEntry) : undefined;
+		if (entryPricing && !isPlanBilled(enriched)) {
 			if (!enriched.pricing) {
 				enriched.pricing = entryPricing;
+				enriched.pricingSource ??= "litellm";
+			} else if (options?.refreshExisting && enriched.pricingSource !== "provider-live") {
+				enriched.pricing = { ...enriched.pricing, ...entryPricing };
+				enriched.pricingSource = "litellm";
 			} else {
-				if (
-					enriched.pricing.cacheReadPerMillion === undefined &&
-					entryPricing.cacheReadPerMillion !== undefined
-				) {
-					enriched.pricing = {
-						...enriched.pricing,
-						cacheReadPerMillion: entryPricing.cacheReadPerMillion,
-					};
+				const mergedPricing = { ...enriched.pricing };
+				for (const key of [
+					"reasoningInputPerMillion",
+					"reasoningOutputPerMillion",
+					"cacheReadPerMillion",
+					"cacheWritePerMillion",
+					"cacheWrite1hPerMillion",
+					"cacheStoragePerMillionPerHour",
+					"batchInputPerMillion",
+					"batchOutputPerMillion",
+					"longContextInputPerMillion",
+					"longContextOutputPerMillion",
+					"longContextThresholdTokens",
+					"imageInputPerImage",
+					"imageOutputPerImage",
+					"audioInputPerMillion",
+					"audioOutputPerMillion",
+					"audioInputPerSecond",
+					"audioOutputPerSecond",
+					"videoInputPerSecond",
+					"videoOutputPerSecond",
+					"videoInputPerMillion",
+					"inputPerMillionCharacters",
+					"outputPerMillionCharacters",
+				] as const) {
+					if (mergedPricing[key] === undefined && entryPricing[key] !== undefined) {
+						(mergedPricing as Record<string, unknown>)[key] = entryPricing[key];
+					}
 				}
-				if (
-					enriched.pricing.cacheWritePerMillion === undefined &&
-					entryPricing.cacheWritePerMillion !== undefined
-				) {
-					enriched.pricing = {
-						...enriched.pricing,
-						cacheWritePerMillion: entryPricing.cacheWritePerMillion,
-					};
-				}
-				if (
-					enriched.pricing.batchInputPerMillion === undefined &&
-					entryPricing.batchInputPerMillion !== undefined
-				) {
-					enriched.pricing = {
-						...enriched.pricing,
-						batchInputPerMillion: entryPricing.batchInputPerMillion,
-					};
-				}
-				if (
-					enriched.pricing.batchOutputPerMillion === undefined &&
-					entryPricing.batchOutputPerMillion !== undefined
-				) {
-					enriched.pricing = {
-						...enriched.pricing,
-						batchOutputPerMillion: entryPricing.batchOutputPerMillion,
-					};
-				}
+				enriched.pricing = mergedPricing;
 			}
 		}
 
-		// Preserve proxy-route pricing while surfacing direct-origin reference pricing.
-		if (entryPricing && enriched.originProvider && enriched.originProvider !== enriched.provider && !enriched.originPricing) {
-			enriched.originPricing = entryPricing;
+		// Preserve proxy-route pricing while surfacing direct-origin reference pricing
+		// sourced ONLY from origin-provider entries (never a reseller's proxy row).
+		if (originNorm && originNorm !== servingNorm && !enriched.originPricing) {
+			const originEntry = this.lookupOriginModel(enriched);
+			const originPricing = originEntry ? this.extractPricing(originEntry) : undefined;
+			if (originPricing) {
+				enriched.originPricing = originPricing;
+			}
 		}
+
+		if (!entry) return enriched;
 
 		// Context window — only when unset (0)
 		if (enriched.contextWindow === 0 && entry.max_input_tokens) {
@@ -147,40 +152,29 @@ export class LiteLLMEnricher implements Enricher {
 			}
 		}
 
-		// Capabilities — add missing ones from litellm flags
+		// Capabilities — add missing ones from litellm flags to both capabilities and rawCapabilities
 		enriched.capabilities = [...enriched.capabilities];
-		if (entry.supports_vision && !enriched.capabilities.includes("vision")) {
-			enriched.capabilities.push("vision");
-		}
-		if (entry.supports_function_calling && !enriched.capabilities.includes("function_calling")) {
-			enriched.capabilities.push("function_calling");
-		}
-		if (entry.supports_prompt_caching && !enriched.capabilities.includes("prompt_caching")) {
-			enriched.capabilities.push("prompt_caching");
-		}
-		if (entry.supports_audio_input && !enriched.capabilities.includes("audio_input")) {
-			enriched.capabilities.push("audio_input");
-		}
-		if (entry.supports_audio_output && !enriched.capabilities.includes("audio_output")) {
-			enriched.capabilities.push("audio_output");
-		}
-		if (entry.supports_video_input && !enriched.capabilities.includes("video_input")) {
-			enriched.capabilities.push("video_input");
-		}
-		if (entry.supports_reasoning && !enriched.capabilities.includes("reasoning")) {
-			enriched.capabilities.push("reasoning");
-		}
-		if (entry.supports_response_schema && !enriched.capabilities.includes("structured_output")) {
-			enriched.capabilities.push("structured_output");
-		}
+		const rawCaps = [...(enriched.rawCapabilities ?? enriched.capabilities)];
+		const addCapability = (flag: string): void => {
+			if (!enriched.capabilities.includes(flag)) enriched.capabilities.push(flag);
+			if (!rawCaps.includes(flag)) rawCaps.push(flag);
+		};
+		if (entry.supports_vision) addCapability("vision");
+		if (entry.supports_function_calling) addCapability("function_calling");
+		if (entry.supports_prompt_caching) addCapability("prompt_caching");
+		if (entry.supports_audio_input) addCapability("audio_input");
+		if (entry.supports_audio_output) addCapability("audio_output");
+		if (entry.supports_video_input) addCapability("video_input");
+		if (entry.supports_reasoning) addCapability("reasoning");
+		if (entry.supports_response_schema) addCapability("structured_output");
+		enriched.rawCapabilities = rawCaps;
 
 		// Tokenizer family — only fill when missing. Prefer a local-runtime value
 		// when the discoverer already supplied one; fall back to heuristic inference
 		// based on origin provider and model ID.
 		if (!enriched.tokenizerFamily) {
 			const localFamily = enriched.localRuntime?.tokenizerFamily;
-			enriched.tokenizerFamily =
-				localFamily ?? inferTokenizerFamily(enriched.originProvider, enriched.id);
+			enriched.tokenizerFamily = localFamily ?? inferTokenizerFamily(enriched.originProvider, enriched.id);
 		}
 
 		// Tool dialect — only fill when missing. The discoverer might know the
@@ -255,19 +249,19 @@ export class LiteLLMEnricher implements Enricher {
 
 		const { id, provider, originProvider } = model;
 
-		// 1. Exact match
-		if (this.data[id]) return this.data[id];
-
-		// 2. provider/id format
+		// 1. Serving-provider prefixed match first so resellers don't collide on bare names
 		const prefixed = `${provider}/${id}`;
 		if (this.data[prefixed]) return this.data[prefixed];
 
-		// 3. originProvider/id — useful when the serving layer prefixes IDs
+		// 2. originProvider/id — useful when the serving layer prefixes IDs
 		//    differently (e.g. bedrock → anthropic).
 		if (originProvider && originProvider !== provider) {
 			const originPrefixed = `${originProvider}/${id}`;
 			if (this.data[originPrefixed]) return this.data[originPrefixed];
 		}
+
+		// 3. Bare exact match
+		if (this.data[id]) return this.data[id];
 
 		// 4. originProvider/normalizedId — strips date suffixes and provider
 		//    namespace segments so "anthropic.claude-opus-4-8-20250514-v1:0"
@@ -278,13 +272,13 @@ export class LiteLLMEnricher implements Enricher {
 			if (this.data[originNormPrefixed]) return this.data[originNormPrefixed];
 		}
 
-		// 5. Lowercase exact match
+		// 5. Lowercase provider/id
 		const lower = id.toLowerCase();
-		if (this.data[lower]) return this.data[lower];
-
-		// 6. Lowercase provider/id
 		const lowerPrefixed = `${provider}/${lower}`;
 		if (this.data[lowerPrefixed]) return this.data[lowerPrefixed];
+
+		// 6. Lowercase bare exact match
+		if (this.data[lower]) return this.data[lower];
 
 		// 7. Lowercase originProvider/normalizedId
 		if (originProvider) {
@@ -295,141 +289,72 @@ export class LiteLLMEnricher implements Enricher {
 		return undefined;
 	}
 
-	/** Convert litellm per-token costs to per-million pricing. */
-	private extractPricing(entry: LiteLLMModelEntry): ModelPricing | undefined {
-		const reasoningInputCost = this.firstFinite(
-			entry.input_cost_per_reasoning_token,
-			entry.reasoning_input_cost_per_token,
-		);
-		const reasoningOutputCost = this.firstFinite(
-			entry.output_cost_per_reasoning_token,
-			entry.reasoning_output_cost_per_token,
-		);
-
-		const baseInput = this.firstFinite(entry.input_cost_per_token);
-		const baseOutput = this.firstFinite(entry.output_cost_per_token);
-		const hasBaseTokenPricing = baseInput !== undefined && baseOutput !== undefined;
-
-		// Multimodal-only entries (TTS by-the-second, image generation, per-character
-		// Vertex models) legitimately publish no token-billed pricing — synthesizing
-		// 0/0 base on those is honest, and downstream free_tier detection skips
-		// non-chat modes. Cache-only / batch-only / reasoning-only entries, on the
-		// other hand, are incomplete catalog rows: synthesizing 0/0 base from them
-		// would falsely flag the model as free_tier, so we refuse.
-		const hasNonTokenPricing =
-			entry.input_cost_per_image !== undefined ||
-			entry.output_cost_per_image !== undefined ||
-			entry.input_cost_per_audio_token !== undefined ||
-			entry.output_cost_per_audio_token !== undefined ||
-			entry.input_cost_per_audio_per_second !== undefined ||
-			entry.output_cost_per_audio_per_second !== undefined ||
-			entry.input_cost_per_video_per_second !== undefined ||
-			entry.output_cost_per_video_per_second !== undefined ||
-			entry.input_cost_per_video_token !== undefined ||
-			entry.input_cost_per_character !== undefined ||
-			entry.output_cost_per_character !== undefined;
-
-		if (!hasBaseTokenPricing && !hasNonTokenPricing) {
-			return undefined;
-		}
-
-		const pricing: ModelPricing = {
-			inputPerMillion: (baseInput ?? 0) * PER_MILLION,
-			outputPerMillion: (baseOutput ?? 0) * PER_MILLION,
-		};
-		if (reasoningInputCost !== undefined) {
-			pricing.reasoningInputPerMillion = reasoningInputCost * PER_MILLION;
-		}
-		if (reasoningOutputCost !== undefined) {
-			pricing.reasoningOutputPerMillion = reasoningOutputCost * PER_MILLION;
-		}
-
-		if (entry.cache_read_input_token_cost !== undefined) {
-			pricing.cacheReadPerMillion = entry.cache_read_input_token_cost * PER_MILLION;
-		}
-		if (entry.cache_creation_input_token_cost !== undefined) {
-			pricing.cacheWritePerMillion = entry.cache_creation_input_token_cost * PER_MILLION;
-		}
-
-		if (entry.input_cost_per_token_batches !== undefined) {
-			pricing.batchInputPerMillion = entry.input_cost_per_token_batches * PER_MILLION;
-		}
-		if (entry.output_cost_per_token_batches !== undefined) {
-			pricing.batchOutputPerMillion = entry.output_cost_per_token_batches * PER_MILLION;
-		}
-
-		// Multimodal — images are already per-unit; audio/video tokens go through PER_MILLION.
-		if (entry.input_cost_per_image !== undefined) {
-			pricing.imageInputPerImage = entry.input_cost_per_image;
-		}
-		if (entry.output_cost_per_image !== undefined) {
-			pricing.imageOutputPerImage = entry.output_cost_per_image;
-		}
-		if (entry.input_cost_per_audio_token !== undefined) {
-			pricing.audioInputPerMillion = entry.input_cost_per_audio_token * PER_MILLION;
-		}
-		if (entry.output_cost_per_audio_token !== undefined) {
-			pricing.audioOutputPerMillion = entry.output_cost_per_audio_token * PER_MILLION;
-		}
-		if (entry.input_cost_per_audio_per_second !== undefined) {
-			pricing.audioInputPerSecond = entry.input_cost_per_audio_per_second;
-		}
-		if (entry.output_cost_per_audio_per_second !== undefined) {
-			pricing.audioOutputPerSecond = entry.output_cost_per_audio_per_second;
-		}
-		if (entry.input_cost_per_video_per_second !== undefined) {
-			pricing.videoInputPerSecond = entry.input_cost_per_video_per_second;
-		}
-		if (entry.output_cost_per_video_per_second !== undefined) {
-			pricing.videoOutputPerSecond = entry.output_cost_per_video_per_second;
-		}
-		if (entry.input_cost_per_video_token !== undefined) {
-			pricing.videoInputPerMillion = entry.input_cost_per_video_token * PER_MILLION;
-		}
-
-		// Character-billed providers (Vertex AI, Azure).
-		if (entry.input_cost_per_character !== undefined) {
-			pricing.inputPerMillionCharacters = entry.input_cost_per_character * PER_MILLION;
-		}
-		if (entry.output_cost_per_character !== undefined) {
-			pricing.outputPerMillionCharacters = entry.output_cost_per_character * PER_MILLION;
-		}
-
-		// Tiered long-context pricing — prefer 128k, fall back to 200k (Claude-style).
-		const tieredIn = this.firstFinite(
-			entry.input_cost_per_token_above_128k_tokens,
-			entry.input_cost_per_token_above_200k_tokens,
-		);
-		const tieredOut = this.firstFinite(
-			entry.output_cost_per_token_above_128k_tokens,
-			entry.output_cost_per_token_above_200k_tokens,
-		);
-		if (tieredIn !== undefined) {
-			pricing.longContextInputPerMillion = tieredIn * PER_MILLION;
-		}
-		if (tieredOut !== undefined) {
-			pricing.longContextOutputPerMillion = tieredOut * PER_MILLION;
-		}
-		if (entry.input_cost_per_token_above_128k_tokens !== undefined || entry.output_cost_per_token_above_128k_tokens !== undefined) {
-			pricing.longContextThresholdTokens = 128_000;
-		} else if (entry.input_cost_per_token_above_200k_tokens !== undefined || entry.output_cost_per_token_above_200k_tokens !== undefined) {
-			pricing.longContextThresholdTokens = 200_000;
-		}
-
-		return pricing;
-	}
-
 	/**
-	 * Return the first defined finite number from a list of optional values.
-	 * This allows tolerant support for field-name variants in upstream data.
+	 * Look up the direct-origin entry for a proxy/reseller model so a reseller's
+	 * own `{provider}/{id}` proxy price is never copied into `originPricing`.
 	 */
-	private firstFinite(...values: Array<number | undefined>): number | undefined {
-		for (const value of values) {
-			if (typeof value === "number" && Number.isFinite(value)) {
-				return value;
+	private lookupServingModel(model: ModelCard): LiteLLMModelEntry | undefined {
+		if (!this.data) return undefined;
+		const { id, provider } = model;
+		const lower = id.toLowerCase();
+		const servingNorm = (normalizeProviderId(provider) ?? provider).toLowerCase();
+		const providerLower = provider.toLowerCase();
+
+		for (const candidate of [`${provider}/${id}`, `${provider}/${lower}`, `${servingNorm}/${id}`, `${servingNorm}/${lower}`]) {
+			if (this.data[candidate]) return this.data[candidate];
+		}
+
+		for (const bareCandidate of [id, lower]) {
+			const row = this.data[bareCandidate];
+			if (!row) continue;
+			const rp = row.litellm_provider?.toLowerCase();
+			if (
+				rp &&
+				(rp === providerLower ||
+					rp === servingNorm ||
+					rp.startsWith(`${providerLower}-`) ||
+					rp.startsWith(`${providerLower}_`) ||
+					rp.startsWith(`${servingNorm}-`) ||
+					rp.startsWith(`${servingNorm}_`))
+			) {
+				return row;
 			}
 		}
 		return undefined;
+	}
+
+	private lookupOriginModel(model: ModelCard): LiteLLMModelEntry | undefined {
+		if (!this.data || !model.originProvider) return undefined;
+		const origin = normalizeProviderId(model.originProvider) ?? model.originProvider;
+		const { id } = model;
+		const normalizedId = normalizeModelId(id);
+		const lower = id.toLowerCase();
+		const lowerNorm = normalizedId.toLowerCase();
+
+		for (const candidate of [
+			`${origin}/${id}`,
+			`${origin}/${normalizedId}`,
+			`${origin}/${lower}`,
+			`${origin}/${lowerNorm}`,
+		]) {
+			if (this.data[candidate]) return this.data[candidate];
+		}
+
+		// Bare ID only matches when LiteLLM tags the row with the same origin provider.
+		for (const bareCandidate of [id, lower, normalizedId, lowerNorm]) {
+			const row = this.data[bareCandidate];
+			if (!row) continue;
+			const rowProvider = row.litellm_provider?.toLowerCase();
+			if (rowProvider === origin || (origin === "google" && rowProvider === "gemini")) {
+				return row;
+			}
+		}
+		return undefined;
+	}
+
+	/** Convert litellm per-token costs to per-million pricing. */
+	private extractPricing(entry: LiteLLMModelEntry): ModelPricing | undefined {
+		return extractLiteLLMPricing(entry);
 	}
 
 	/** Map litellm mode strings to our ModelMode type. */
@@ -440,6 +365,8 @@ export class LiteLLMEnricher implements Enricher {
 				return "chat";
 			case "embedding":
 				return "embedding";
+			case "rerank":
+				return "rerank";
 			case "image_generation":
 				return "image";
 			case "video_generation":
